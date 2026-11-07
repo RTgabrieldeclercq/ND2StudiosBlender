@@ -1,4 +1,5 @@
-/* ND2Studios standalone viewer (2026-11-05) — vanilla JavaScript, no dependencies.
+/* ND2Studios standalone viewer (2026-11-05, panels 2026-11-07) — vanilla JavaScript, no
+ * dependencies.
  *
  * The Viewer's controls and arithmetic, rebuilt for a browser: the additive composite
  * (nodelab_v2.viewer.composite_with_clim), the 1 / 99.5-percentile Auto (_auto_clim), the
@@ -6,19 +7,31 @@
  * strips with a play button and an fps spinner each, the hover readout (_hover_text), the
  * 1-2-5 scale bar (movie_draw._scalebar) and the timestamp (placement.elapsed_text), and the
  * overlays — points, labels, tracks, a scalar wash, a field raster, vectors — in the looks
- * nodelab_v2.overlays declares. ND2V.core holds the pure functions so they can be checked
- * outside a browser; ND2V.mount / ND2V.mountFigure build the DOM.
+ * nodelab_v2.overlays declares.
+ *
+ * Panels. The controls are PANELS — Playback, Channels & LUTs, Overlays, View — each built
+ * for a GROUP of viewers (ND2V.panels.<kind>(group)): one viewer in the standalone page,
+ * where they stack in the side bar; on a figure page every live item has a ⋯ button whose
+ * menu opens any of them as a floating card beside the item, and a panel PLACED on the page
+ * in the editor (fig.panels) is built once for every item it drives, so one Playback strip
+ * scrubs a label image and a tracking image of the same frames together. Charts are drawn
+ * live from their geometry (ND2V.ChartView): a legend entry hides its series, a marker
+ * answers a hover, ⋯ downloads the values. ND2V.core holds the pure functions so they can
+ * be checked outside a browser; ND2V.mount / ND2V.mountFigure build the DOM.
  */
 (function () {
 "use strict";
 const ND2V = window.ND2V = window.ND2V || {};
-ND2V.version = "1";
+ND2V.version = "2";
 const GOLDEN = 137.507764;
+const PT_MM = 25.4 / 72;
 const BAR_STEPS_UM = [0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 5000, 10000];
 const PRESET_FALLBACK = [["Red", [255, 40, 40]], ["Green", [60, 255, 80]], ["Blue", [70, 120, 255]],
   ["Cyan", [60, 230, 240]], ["Magenta", [255, 70, 220]], ["Yellow", [255, 220, 60]],
   ["Orange", [255, 150, 40]], ["Grey", [210, 214, 222]]];
-const INK = "#c9d2de", MUTED = "#6f7c8d", ACCENT = "#6fe3ff", BODY = "#1e242c";
+const INK = "#c9d2de", ACCENT = "#6fe3ff", BODY = "#1e242c";
+const PANEL_NAMES = { playback: "Playback", channels: "Channels & LUTs", overlays: "Overlays", view: "View & export" };
+const SVG_NS = "http://www.w3.org/2000/svg";
 
 // ───────────────────────────── core: pure functions ─────────────────────────────
 const clamp = (v, lo, hi) => v < lo ? lo : (v > hi ? hi : v);
@@ -107,8 +120,16 @@ function Scale(kind, lo, hi, m0, m1) {    // figure.charts.Scale (mm ↔ data)
   const a = log ? Math.log10(Math.max(lo, 1e-300)) : lo, b = log ? Math.log10(Math.max(hi, 1e-300)) : hi;
   return { fromMm: mm => { const f = (mm - m0) / ((m1 - m0) || 1); const v = a + f * (b - a); return log ? Math.pow(10, v) : v; } };
 }
+function sharedFrames(lists) {            // the frames a group scrubs: the intersection when it
+  const L = lists.filter(f => f && f.length > 1);   // holds more than one, else the union
+  if (!L.length) return [];
+  const inter = L[0].filter(f => L.every(l => l.includes(f)));
+  if (inter.length > 1) return inter;
+  const u = new Set(); for (const l of L) for (const f of l) u.add(f);
+  return Array.from(u).sort((a, b) => a - b);
+}
 ND2V.core = { flatWindow, percentile, autoWindow, histogram, composite, elapsedText, fmtIntensity,
-  hsvRgb, slotColor, scalebar, hexRgb, sampleValues, Scale };
+  hsvRgb, slotColor, scalebar, hexRgb, sampleValues, Scale, sharedFrames };
 
 // ───────────────────────────── plane store ─────────────────────────────
 function decodeRecord(rec) {
@@ -153,12 +174,33 @@ function h(tag, attrs, ...kids) {
   for (const kid of kids) if (kid != null) e.append(kid);
   return e;
 }
+function svgEl(tag, attrs) { const e = document.createElementNS(SVG_NS, tag); for (const k in (attrs || {})) if (attrs[k] != null) e.setAttribute(k, attrs[k]); return e; }
 function btn(label, onclick, cls) { return h("button", { class: "nd2v-btn" + (cls ? " " + cls : ""), onclick, text: label }); }
 function numInput(value, step, onchange, cls) {
   const i = h("input", { class: "nd2v-num" + (cls ? " " + cls : ""), type: "number", step: step || "any", value });
   i.addEventListener("change", () => onchange(Number(i.value))); return i;
 }
 function deep(o) { return JSON.parse(JSON.stringify(o)); }
+function closeMenus() { document.querySelectorAll(".nd2v-menu").forEach(m => m.remove()); }
+function popMenu(x, y, head, entries) {   // entries: [label, fn] | null (a rule) | [label, fn, {on}]
+  closeMenus();
+  const menu = h("div", { class: "nd2v-menu", style: `left:${x}px;top:${y}px` });
+  if (head) menu.append(h("div", { class: "head", text: head }));
+  for (const e of entries) {
+    if (!e) { menu.append(h("div", { class: "rule" })); continue; }
+    const [label, fn, opt] = e; const row = h("div", { class: "item" + (opt && opt.on ? " on" : ""), onclick: () => { menu.remove(); fn(); } }, h("span", { class: "tick", text: opt && opt.on ? "✓" : "" }), h("span", { text: label }));
+    if (opt && opt.hint) row.title = opt.hint; menu.append(row);
+  }
+  document.body.append(menu);
+  const r = menu.getBoundingClientRect();
+  if (r.right > window.innerWidth - 4) menu.style.left = `${Math.max(4, x - r.width)}px`;
+  if (r.bottom > window.innerHeight - 4) menu.style.top = `${Math.max(4, y - r.height)}px`;
+  const close = ev => { if (!menu.contains(ev.target)) { menu.remove(); document.removeEventListener("pointerdown", close, true); } };
+  setTimeout(() => document.addEventListener("pointerdown", close, true), 0);
+  return menu;
+}
+function download(name, text, type) { const a = document.createElement("a"); a.download = name; a.href = URL.createObjectURL(new Blob([text], { type: type || "text/plain" })); a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 2000); }
+function safeName(s) { return String(s || "figure").replace(/[^\w.-]+/g, "_"); }
 
 // ───────────────────────────── histogram LUT ─────────────────────────────
 class HistLUT {
@@ -225,12 +267,15 @@ class HistLUT {
 }
 
 // ───────────────────────────── a frame strip ─────────────────────────────
+// `target` is a Viewer or a ViewerGroup: get(axis), setAxis(axis, frame), stopAll(),
+// axisCount(axis), times()
 class Strip {
-  constructor(axis, frames, viewer, compact) {
-    this.axis = axis; this.frames = frames; this.viewer = viewer; this.playing = false; this.timer = null; this.fps = 10; this.ticks = []; this.shown = 0;
+  constructor(axis, frames, target, compact, fps) {
+    this.axis = axis; this.frames = frames; this.target = target; this.playing = false; this.timer = null; this.fps = fps || 10; this.ticks = [];
     this.cv = h("canvas", { class: "nd2v-strip", tabindex: "0" });
     this.play = btn("▶", () => this.toggle(), "play small");
-    this.fpsIn = numInput(10, 1, v => { this.fps = Math.max(0.5, v || 10); if (this.playing) this.start(); });
+    this.play.title = `play ${axis.toUpperCase()} (space on the image plays T)`;
+    this.fpsIn = numInput(this.fps, 1, v => { this.fps = Math.max(0.5, v || 10); if (this.playing) this.start(); });
     this.fpsIn.title = "target frames per second for ▶";
     this.read = h("span", { class: "nd2v-readout" });
     this.el = h("div", { class: "nd2v-axis" }, h("span", { class: "ax", text: axis.toUpperCase() }), this.play, this.cv, h("div", { class: "fps" }, this.fpsIn, h("span", { text: "fps" })), this.read);
@@ -242,15 +287,15 @@ class Strip {
     this.cv.addEventListener("wheel", e => { e.preventDefault(); this.step(e.deltaY > 0 ? 1 : -1); }, { passive: false });
     this.cv.addEventListener("keydown", e => { if (e.key === "ArrowRight") { this.step(1); e.preventDefault(); } if (e.key === "ArrowLeft") { this.step(-1); e.preventDefault(); } });
   }
-  index() { return Math.max(0, this.frames.indexOf(this.viewer.get(this.axis))); }
-  set(i) { i = clamp(i, 0, this.frames.length - 1); this.viewer.setAxis(this.axis, this.frames[i]); }
+  index() { const cur = this.target.get(this.axis); let i = this.frames.indexOf(cur); if (i < 0) { i = 0; for (let k = 0; k < this.frames.length; k++) if (this.frames[k] <= cur) i = k; } return i; }
+  set(i) { i = clamp(i, 0, this.frames.length - 1); this.target.setAxis(this.axis, this.frames[i]); this.paint(); }
   step(d) { this.set(this.index() + d); }
-  toggle() { if (this.playing) this.stop(); else { this.viewer.stopAll(); this.start(); } }
-  start() { this.stop(); this.playing = true; this.play.textContent = "⏸"; this.play.classList.add("on"); this.ticks = []; this.timer = setInterval(() => { this.ticks.push(performance.now()); if (this.ticks.length > 20) this.ticks.shift(); this.set((this.index() + 1) % this.frames.length); this.paint(); }, Math.max(1, 1000 / this.fps)); }
+  toggle() { if (this.playing) this.stop(); else { this.target.stopAll(); this.start(); } }
+  start() { this.stop(); this.playing = true; this.play.textContent = "⏸"; this.play.classList.add("on"); this.ticks = []; this.timer = setInterval(() => { this.ticks.push(performance.now()); if (this.ticks.length > 20) this.ticks.shift(); this.set((this.index() + 1) % this.frames.length); }, Math.max(1, 1000 / this.fps)); }
   stop() { if (this.timer) clearInterval(this.timer); this.timer = null; this.playing = false; this.play.textContent = "▶"; this.play.classList.remove("on"); this.paint(); }
   hoverTip(e) {
     if (this.axis !== "t") { this.cv.title = ""; return; }
-    const secs = this.viewer.doc.times && this.viewer.doc.times.seconds; if (!secs) { this.cv.title = ""; return; }
+    const tm = this.target.times(); const secs = tm && tm.seconds; if (!secs) { this.cv.title = ""; return; }
     const r = this.cv.getBoundingClientRect(); const i = clamp(Math.floor((e.clientX - r.left) / Math.max(1, r.width) * this.frames.length), 0, this.frames.length - 1); const t = this.frames[i];
     const span = secs[secs.length - 1] - secs[0]; let s = `t ${t + 1}: ${elapsedText(secs[t] - secs[0], span)} after frame 0`;
     if (t > 0) s += ` · ${(secs[t] - secs[t - 1]).toFixed(2)} s after the frame before`;
@@ -266,8 +311,160 @@ class Strip {
     if (boxes) { for (let i = 0; i < n; i++) { ctx.fillStyle = i === cur ? ACCENT : "#39424f"; ctx.fillRect(1 + i * bw, 3, Math.max(1, bw - 1), H - 6); } }
     else { ctx.fillStyle = "#39424f"; ctx.fillRect(1, 3, W - 2, H - 6); ctx.fillStyle = ACCENT; ctx.fillRect(1 + cur / n * (W - 2), 2, Math.max(2, (W - 2) / n), H - 4); }
     let rate = ""; if (this.playing && this.ticks.length > 2) { const d = (this.ticks[this.ticks.length - 1] - this.ticks[0]) / (this.ticks.length - 1); rate = ` · ${(1000 / d).toFixed(1)} fps`; }
-    this.read.textContent = `${this.axis} ${this.frames[cur] + 1}/${this.viewer.doc.axes[this.axis]}${rate}`;
+    this.read.textContent = `${this.axis} ${this.frames[cur] + 1}/${this.target.axisCount(this.axis)}${rate}`;
   }
+}
+
+// ───────────────────────────── a group of viewers ─────────────────────────────
+// What a panel drives: one viewer in the standalone page, several on a figure page. The
+// first viewer leads (its channels, its looks are what the panel shows); every change is
+// applied to all of them.
+class ViewerGroup {
+  constructor(viewers) { this.viewers = viewers.filter(Boolean); }
+  get leader() { return this.viewers[0]; }
+  get(axis) { return this.leader ? this.leader.get(axis) : 0; }
+  frames(axis) { return sharedFrames(this.viewers.map(v => v.shownFrames(axis))); }
+  setAxis(axis, value) { for (const v of this.viewers) v.setFrame({ [axis]: value }); }
+  stopAll() { for (const v of this.viewers) v.stopAll(); }
+  axisCount(axis) { return Math.max(1, ...this.viewers.map(v => v.doc.axes[axis] || 1)); }
+  times() { return this.leader ? this.leader.doc.times : null; }
+  listen(panel) { for (const v of this.viewers) v.listeners.push(panel); }
+  each(fn) { for (const v of this.viewers) fn(v); }
+}
+
+// ───────────────────────────── the panels ─────────────────────────────
+function section(title, extra) { const head = h("h4", { text: title }); if (extra) head.append(h("span", { class: "sp" }), extra); return h("div", { class: "nd2v-section" }, head); }
+
+function playbackPanel(group, opts) {
+  opts = opts || {};
+  const el = h("div", { class: "nd2v-panel nd2v-playback" });
+  const strips = [];
+  for (const ax of (opts.axes || ["m", "t", "z"])) {
+    const frames = group.frames(ax);
+    if (frames.length > 1) { const s = new Strip(ax, frames, group, !!opts.compact, opts.fps); strips.push(s); el.append(s.el); }
+  }
+  if (!strips.length) el.append(h("div", { class: "nd2v-note", text: group.viewers.length ? "one frame on every axis — nothing to play" : "no image is linked to this panel" }));
+  const panel = { kind: "playback", el, strips, onFrame() { for (const s of strips) s.paint(); }, paint() { for (const s of strips) s.paint(); } };
+  group.listen(panel);
+  return panel;
+}
+
+function channelsPanel(group, opts) {
+  opts = opts || {};
+  const lead = group.leader, el = h("div", { class: "nd2v-panel nd2v-channels" });
+  if (!lead) { el.append(h("div", { class: "nd2v-note", text: "no image is linked to this panel" })); return { kind: "channels", el }; }
+  const autoBtn = btn("Auto", () => { const on = !lead.autoOn; group.each(v => { v.autoOn = on; if (on) for (const c of v.chans) c.userWindow = false; v.render(); }); autoBtn.classList.toggle("on", on); }, lead.autoOn ? "on" : "");
+  autoBtn.title = "Auto: recompute the 1 / 99.5-percentile window for every frame";
+  const fitBtn = btn("Fit", () => { for (const c of cols) c.hist.fitView(); }); fitBtn.title = "zoom every histogram to its window";
+  const splitBtn = btn("⊞ Split", () => { const on = !lead.split; group.each(v => { v.split = on; v.draw(); }); splitBtn.classList.toggle("on", on); }, lead.split ? "on" : "");
+  splitBtn.title = "split-channel view: the composite plus one pane per active channel, one shared zoom";
+  el.append(h("div", { class: "nd2v-chan-tools" }, autoBtn, fitBtn, splitBtn));
+  const colsEl = h("div", { class: "nd2v-cols" }); el.append(colsEl);
+  const cols = [];
+  for (const c of lead.chans) {
+    const col = h("div", { class: "nd2v-col" });
+    const b = h("button", { class: "nd2v-chbtn", text: c.name, title: c.emission_nm ? `${c.name} · emission ${c.emission_nm} nm · right-click for the colour` : `${c.name} · right-click for the colour` });
+    const style = () => { b.style.background = rgbCss(c.rgb, 0.22); b.style.borderColor = rgbCss(c.rgb); b.style.color = rgbCss(c.rgb); b.classList.toggle("off", !c.on); };
+    b.addEventListener("click", () => { group.each(v => v.applyChannel(c.c, { on: !c.on })); style(); });
+    b.addEventListener("contextmenu", e => { e.preventDefault(); colorMenu(lead, c, e.clientX, e.clientY, rgb => { group.each(v => v.applyChannel(c.c, { rgb: rgb.slice() })); hist.setTint(rgb); style(); }); });
+    const hist = new HistLUT((lo, hi) => { group.each(v => v.applyChannel(c.c, { lo, hi, userWindow: true })); loIn.value = fmtIntensity(lo); hiIn.value = fmtIntensity(hi); }, g => { group.each(v => v.applyChannel(c.c, { gamma: g })); });
+    hist.setRange(c.range[0], c.range[1]); hist.setWindow(c.lo, c.hi); hist.setGamma(c.gamma); hist.setTint(c.rgb);
+    const loIn = numInput(fmtIntensity(c.lo), "any", v => { group.each(x => x.applyChannel(c.c, { lo: v, userWindow: true })); hist.setWindow(c.lo, c.hi); });
+    const hiIn = numInput(fmtIntensity(c.hi), "any", v => { group.each(x => x.applyChannel(c.c, { hi: v, userWindow: true })); hist.setWindow(c.lo, c.hi); });
+    loIn.title = "black point (lo)"; hiIn.title = "white point (hi)"; style();
+    col.append(b, hist.cv, h("div", { class: "nd2v-lohi" }, loIn, hiIn));
+    colsEl.append(col); cols.push({ c: c.c, hist, loIn, hiIn, style });
+    const pl = lead.planes[c.c]; if (pl) hist.setValues(pl);
+  }
+  const panel = { kind: "channels", el, cols, onRender(v) {
+    if (v !== lead) return;
+    for (const col of cols) { const c = lead.chans.find(x => x.c === col.c); const pl = lead.planes[col.c]; if (!c) continue; col.hist.setWindow(c.lo, c.hi); col.hist.setGamma(c.gamma); col.hist.setTint(c.rgb); if (pl) col.hist.setValues(pl); col.loIn.value = fmtIntensity(c.lo); col.hiIn.value = fmtIntensity(c.hi); col.style(); }
+    autoBtn.classList.toggle("on", !!lead.autoOn); splitBtn.classList.toggle("on", !!lead.split);
+  }, paint() { for (const col of cols) col.hist.paint(); } };
+  group.listen(panel);
+  return panel;
+}
+
+function colorMenu(viewer, c, x, y, pick) {
+  closeMenus();
+  const menu = h("div", { class: "nd2v-menu", style: `left:${x}px;top:${y}px` }, h("div", { class: "head", text: `${c.name} colour` }));
+  const choose = rgb => { menu.remove(); pick(rgb); };
+  for (const p of (viewer.doc.presets || PRESET_FALLBACK.map(([name, rgb]) => ({ name, rgb })))) menu.append(h("div", { class: "item", onclick: () => choose(p.rgb) }, h("span", { class: "sw", style: `background:${rgbCss(p.rgb)}` }), p.name));
+  const custom = h("input", { type: "color", value: `#${c.rgb.map(v => v.toString(16).padStart(2, "0")).join("")}` }); custom.addEventListener("input", () => choose(hexRgb(custom.value)));
+  menu.append(h("div", { class: "item" }, custom, "Custom colour…"));
+  const emis = viewer.doc.channels.find(d => d.c === c.c); if (emis) menu.append(h("div", { class: "item", onclick: () => choose(emis.rgb.slice()) }, h("span", { class: "sw", style: `background:${rgbCss(emis.rgb)}` }), "Reset to emission colour"));
+  document.body.append(menu);
+  const close = e => { if (!menu.contains(e.target)) { menu.remove(); document.removeEventListener("pointerdown", close, true); } };
+  setTimeout(() => document.addEventListener("pointerdown", close, true), 0);
+}
+
+function overlaysPanel(group) {
+  const lead = group.leader, box = h("div", { class: "nd2v-panel nd2v-ov" });
+  if (!lead) { box.append(h("div", { class: "nd2v-note", text: "no image is linked to this panel" })); return { kind: "overlays", el: box }; }
+  const ov = lead.ov, tabs = h("div", { class: "nd2v-tabs" }), bodies = [];
+  const avail = ["points", "labels", "tracks", "voxels", "field", "vectors"].filter(t => ov[t]);
+  if (!avail.length) box.append(h("div", { class: "nd2v-note", text: "this result carries no overlay" }));
+  const show = name => { for (const [n, b, t] of bodies) { b.classList.toggle("on", n === name); t.classList.toggle("on", n === name); } };
+  const set = (tab, key, val, redraw) => group.each(v => { if (!v.look[tab]) return; v.look[tab][key] = val; if (redraw) v.invalidate(tab); v.draw(); });
+  const slider = (tab, look, key, lo, hi, step, redraw) => { const r = h("input", { class: "nd2v-range", type: "range", min: lo, max: hi, step, value: look[key] }); r.title = `${key}: ${look[key]}`; r.addEventListener("input", () => { r.title = `${key}: ${r.value}`; set(tab, key, Number(r.value), redraw); }); return r; };
+  const check = (tab, look, key, label, redraw) => { const c = h("input", { type: "checkbox" }); c.checked = !!look[key]; c.addEventListener("change", () => set(tab, key, c.checked, redraw)); return h("label", {}, c, ` ${label}`); };
+  for (const tab of avail) {
+    const look = lead.look[tab], body = h("div", { class: "nd2v-tabbody" }), tb = btn(tab[0].toUpperCase() + tab.slice(1), () => show(tab), "nd2v-tab small");
+    tabs.append(tb); bodies.push([tab, body, tb]);
+    const sel = (key, options) => { const s = h("select", { class: "nd2v-num" }); for (const o of options) s.append(h("option", { value: o, text: o })); s.value = look[key]; s.addEventListener("change", () => set(tab, key, s.value, true)); return s; };
+    const row = (...kids) => body.append(h("div", { class: "nd2v-row" }, ...kids));
+    row(check(tab, look, "enabled", `draw ${tab}`), h("span", { class: "sp" }), h("label", { text: "opacity" }), slider(tab, look, "opacity", 0, 100, 1));
+    if (tab === "points") { row(h("label", { text: "colour by" }), sel("color_mode", ["single", "per_point", "per_z", "per_layer"]), h("label", { text: "size" }), slider(tab, look, "unit_px", 1, 8, 0.5)); row(check(tab, look, "z_project", "show points from every Z"), h("label", { text: "off-plane opacity" }), slider(tab, look, "off_opacity", 0, 100, 1)); if (ov.points.layers) body.append(h("div", { class: "nd2v-note", text: "layers: " + ov.points.layers.join(", ") })); }
+    if (tab === "labels") { row(h("label", { text: "style" }), sel("style", ["outline", "fill", "both"]), h("label", { text: "width" }), slider(tab, look, "width", 0.5, 6, 0.5)); row(check(tab, look, "show_ids", "ids"), h("label", { text: "fill opacity" }), slider(tab, look, "fill_opacity", 0, 100, 1, true), h("label", { text: "colour" }), sel("color_mode", ["per_label", "single"])); body.append(h("div", { class: "nd2v-note", text: `raster: ${ov.labels.layer || "?"}` })); }
+    if (tab === "tracks") { row(h("label", { text: "trail" }), sel("trail", ["all", "past", "window"]), h("label", { text: "window" }), slider(tab, look, "window", 1, 50, 1), h("label", { text: "width" }), slider(tab, look, "width", 0.5, 6, 0.5)); row(check(tab, look, "fade", "fade with age"), h("label", { text: "colour" }), sel("color_mode", ["per_track", "single"])); }
+    if (tab === "voxels") { row(h("label", { text: "colour map" }), sel("colormap", Object.keys(lead.doc.cmaps || { viridis: 1 })), h("label", { text: "alpha" }), sel("alpha_mode", ["ramp", "flat", "gated"])); const au = h("input", { type: "checkbox" }); au.checked = !!look.clim_auto; const lo = numInput(look.clim_lo, "any", v => { set(tab, "clim_lo", v, true); set(tab, "clim_auto", false, true); au.checked = false; }); const hi = numInput(look.clim_hi, "any", v => { set(tab, "clim_hi", v, true); set(tab, "clim_auto", false, true); au.checked = false; }); au.addEventListener("change", () => set(tab, "clim_auto", au.checked, true)); row(h("label", {}, au, " limits from the data"), lo, hi); }
+    if (tab === "field") { row(h("label", { text: "style" }), sel("style", ["smooth", "cells"]), h("label", { text: "colour map" }), sel("colormap", ["auto"].concat(Object.keys(lead.doc.cmaps || {})))); const lim = sel("limits", ["series", "frame", "manual"]); const lo = numInput(look.clim_lo, "any", v => { set(tab, "clim_lo", v, true); set(tab, "limits", "manual", true); lim.value = "manual"; }); const hi = numInput(look.clim_hi, "any", v => { set(tab, "clim_hi", v, true); set(tab, "limits", "manual", true); lim.value = "manual"; }); row(h("label", { text: "limits" }), lim, lo, hi); row(check(tab, look, "colorbar", "colour bar")); body.append(h("div", { class: "nd2v-note", text: `${ov.field.layer} · ${ov.field.label}` })); }
+    if (tab === "vectors") { row(check(tab, look, "auto_scale", "auto length"), h("label", { text: "× scale" }), slider(tab, look, "scale", 0.1, 10, 0.1), h("label", { text: "every" }), slider(tab, look, "every", 1, 20, 1)); row(h("label", { text: "colour" }), sel("color_mode", ["magnitude", "flat"]), h("label", { text: "width" }), slider(tab, look, "width", 0.5, 5, 0.5)); }
+    box.append(body);
+  }
+  if (avail.length) { box.prepend(tabs); show(avail[0]); }
+  for (const u of (ov.unsupported || [])) box.append(h("div", { class: "nd2v-note", text: `the ${u} overlay is not drawn in an HTML view` }));
+  for (const n of (ov.notes || [])) box.append(h("div", { class: "nd2v-note", text: n }));
+  return { kind: "overlays", el: box };
+}
+
+function viewPanel(group) {
+  const lead = group.leader, el = h("div", { class: "nd2v-panel nd2v-view" });
+  if (!lead) { el.append(h("div", { class: "nd2v-note", text: "no image is linked to this panel" })); return { kind: "view", el }; }
+  const row = h("div", { class: "nd2v-row" });
+  row.append(btn("Fit", () => group.each(v => v.fit(true))), btn("1:1", () => group.each(v => v.one())), btn("Save PNG", () => group.each(v => v.savePng())));
+  const sb = h("input", { type: "checkbox" }); sb.checked = !!lead.doc.scalebar.show; sb.addEventListener("change", () => group.each(v => { v.doc.scalebar.show = sb.checked; v.draw(); }));
+  row.append(h("label", {}, sb, " scale bar"));
+  const ts = h("select", { class: "nd2v-num" }); for (const [v, l] of [["elapsed", "elapsed time"], ["clock", "clock"], ["frame", "frame"], ["elapsed_clock", "elapsed + clock"], ["off", "no timestamp"]]) ts.append(h("option", { value: v, text: l }));
+  ts.value = lead.doc.timestamp.mode || "off"; ts.addEventListener("change", () => group.each(v => { v.doc.timestamp.mode = ts.value; v.draw(); })); row.append(ts);
+  el.append(row, h("div", { class: "nd2v-note", text: "keys on the image: ← → T · ↑ ↓ Z · PgUp PgDn M · space play · Home fit · 0 one-to-one · S split · wheel zoom · drag pan" }));
+  return { kind: "view", el };
+}
+const PANELS = { playback: playbackPanel, channels: channelsPanel, overlays: overlaysPanel, view: viewPanel };
+ND2V.panels = PANELS;
+ND2V.ViewerGroup = ViewerGroup;
+
+// ───────────────────────────── floating cards ─────────────────────────────
+// A panel opened from a ⋯ menu floats beside its item inside the figure sheet; its header
+// drags it, ✕ closes it; one card per (item, kind).
+function floatCard(host, title, body, near) {
+  const card = h("div", { class: "nd2v-float" });
+  const head = h("div", { class: "nd2v-float-head" }, h("span", { class: "t", text: title }), h("span", { class: "sp" }));
+  const x = btn("✕", () => card.remove(), "small flat"); head.append(x);
+  card.append(head, body); host.append(card);
+  const hr = host.getBoundingClientRect();
+  let left = near.right - hr.left + 8, top = near.top - hr.top;
+  if (left + 300 > hr.width) left = Math.max(0, near.left - hr.left - 308);
+  if (left < 0) left = Math.max(0, near.left - hr.left);
+  card.style.left = `${left}px`; card.style.top = `${Math.max(0, top)}px`;
+  head.addEventListener("pointerdown", e => {
+    if (e.target === x) return;
+    const r0 = card.getBoundingClientRect(), x0 = e.clientX, y0 = e.clientY; head.setPointerCapture(e.pointerId);
+    const mv = ev => { card.style.left = `${r0.left - hr.left + ev.clientX - x0}px`; card.style.top = `${r0.top - hr.top + ev.clientY - y0}px`; };
+    const up = () => { head.removeEventListener("pointermove", mv); head.removeEventListener("pointerup", up); };
+    head.addEventListener("pointermove", mv); head.addEventListener("pointerup", up); e.preventDefault();
+  });
+  return card;
 }
 
 // ───────────────────────────── the viewer ─────────────────────────────
@@ -281,7 +478,7 @@ class Viewer {
     this.split = false; this.look = deep(doc.overlays.look || {}); this.ov = doc.overlays || {};
     for (const tab of ["points", "labels", "tracks", "voxels", "field", "vectors"]) if (!this.ov[tab] && this.look[tab]) this.look[tab].enabled = false;
     this.zoom = 1; this.ox = 0; this.oy = 0; this.userView = false; this.gen = 0; this.planes = {}; this.labelCache = new Map(); this.rgbaCache = new Map();
-    this.pointIndex = null; this.tracksByM = null; this.hoverPt = null; this.hists = {};
+    this.pointIndex = null; this.tracksByM = null; this.hoverPt = null; this.listeners = []; this.floats = {}; this.readoutOn = false;
     this.build(); this.indexOverlays();
     this.ro = new ResizeObserver(() => this.resize()); this.ro.observe(this.stage);
     this.resize(); this.render();
@@ -289,124 +486,103 @@ class Viewer {
   // ── state ──
   get(axis) { return axis === "m" ? this.m : axis === "t" ? this.t : this.zIndex(); }
   zIndex() { const v = parseInt(this.z, 10); return Number.isFinite(v) ? v : 0; }
-  setAxis(axis, value, silent) {
-    if (axis === "m") this.m = value; else if (axis === "t") this.t = value; else this.z = String(value);
-    for (const s of this.strips) s.paint();
-    this.render();
-    if (!silent && this.opts.onFrame) this.opts.onFrame(this, axis, value);
+  shownFrames(axis) { return axis === "z" ? this.doc.shown.z.map(v => parseInt(v, 10)).filter(Number.isFinite) : (this.doc.shown[axis] || []); }
+  axisCount(axis) { return this.doc.axes[axis] || 1; }
+  times() { return this.doc.times; }
+  setAxis(axis, value) { this.setFrame({ [axis]: value }); }
+  setFrame(f, fromLink) {
+    let changed = false;
+    if (f.m != null && this.doc.shown.m.includes(f.m) && f.m !== this.m) { this.m = f.m; changed = true; }
+    if (f.t != null && this.doc.shown.t.includes(f.t) && f.t !== this.t) { this.t = f.t; changed = true; }
+    if (f.z != null && this.doc.shown.z.includes(String(f.z)) && String(f.z) !== this.z) { this.z = String(f.z); changed = true; }
+    if (!changed) return;
+    this.render(); this.notify("onFrame");
+    if (!fromLink && this.opts.onFrame) this.opts.onFrame(this, f);
   }
-  setFrame(f) { let changed = false; if (f.m != null && this.doc.shown.m.includes(f.m) && f.m !== this.m) { this.m = f.m; changed = true; } if (f.t != null && this.doc.shown.t.includes(f.t) && f.t !== this.t) { this.t = f.t; changed = true; } if (f.z != null && this.doc.shown.z.includes(String(f.z)) && String(f.z) !== this.z) { this.z = String(f.z); changed = true; } if (changed) { for (const s of this.strips) s.paint(); this.render(); } }
-  stopAll() { for (const s of this.strips) s.stop(); }
+  notify(what) { for (const l of this.listeners) if (l[what]) l[what](this); }
+  stopAll() { for (const l of this.listeners) if (l.strips) for (const s of l.strips) s.stop(); }
+  stepAxis(axis, d) { const fr = this.shownFrames(axis); if (fr.length < 2) return; let i = fr.indexOf(this.get(axis)); if (i < 0) i = 0; this.setFrame({ [axis]: fr[clamp(i + d, 0, fr.length - 1)] }); }
+  stripFor(axis) { for (const l of this.listeners) if (l.strips) { const s = l.strips.find(x => x.axis === axis); if (s) return s; } return null; }
+  applyChannel(c, patch) {
+    const ch = this.chans.find(x => x.c === c); if (!ch) return;
+    for (const k in patch) ch[k] = patch[k];
+    if ("lo" in patch || "hi" in patch) ch.userWindow = patch.userWindow !== false;
+    this.render();
+  }
   frameKey(c) { return `${this.m},${this.t},${this.z},${c}`; }
   ovKey() { return `${this.m},${this.t},${this.z}`; }
   // ── DOM ──
   build() {
-    const doc = this.doc, el = this.el; el.classList.add("nd2v"); if (this.compact) el.classList.add("compact");
+    const el = this.el; el.classList.add("nd2v"); if (this.compact) el.classList.add("compact");
     this.canvas = h("canvas"); this.stage = h("div", { class: "nd2v-stage", tabindex: "0" }, this.canvas);
     this.hover = h("div", { class: "nd2v-hover hint", text: "hover the image to read a pixel" });
     this.status = h("div", { class: "nd2v-status" });
     this.main = h("div", { class: "nd2v-main" }, this.stage, this.hover, this.status);
-    this.side = h("div", { class: "nd2v-side" });
-    el.append(this.main, this.side);
+    el.append(this.main);
     this.buf = document.createElement("canvas");
-    // playback
-    this.strips = [];
-    const pb = h("div", { class: "nd2v-section" }, h("h4", { text: "Playback" }));
-    for (const ax of ["m", "t", "z"]) { const frames = ax === "z" ? doc.shown.z.map(v => parseInt(v, 10)).filter(Number.isFinite) : doc.shown[ax]; if (frames.length > 1) { const s = new Strip(ax, frames, this, false); this.strips.push(s); pb.append(s.el); } }
-    if (this.strips.length) this.side.append(pb);
-    if (this.compact && this.strips.length) { this.mini = h("div", { class: "nd2v-ministrip" }); for (const s of this.strips) { const s2 = new Strip(s.axis, s.frames, this, true); this.strips.push(s2); this.mini.append(s2.el); } this.stage.append(this.mini); }
-    // channels
-    const ch = h("div", { class: "nd2v-section" }, h("h4", { text: "Channels" }));
-    this.autoBtn = btn("Auto", () => { this.autoOn = !this.autoOn; this.autoBtn.classList.toggle("on", this.autoOn); if (this.autoOn) for (const c of this.chans) c.userWindow = false; this.render(); }, this.autoOn ? "on" : "");
-    this.autoBtn.title = "Auto: recompute the 1 / 99.5-percentile window for every frame";
-    this.fitBtn = btn("Fit", () => { for (const k in this.hists) this.hists[k].fitView(); }); this.fitBtn.title = "zoom every histogram to its window";
-    this.splitBtn = btn("⊞ Split", () => { this.split = !this.split; this.splitBtn.classList.toggle("on", this.split); this.draw(); }); this.splitBtn.title = "split-channel view: the composite plus one pane per active channel, one shared zoom";
-    this.ovBtn = btn("◈ Overlays", () => { this.ovBox.classList.toggle("open"); }); this.ovBtn.title = "overlay settings";
-    ch.append(h("div", { class: "nd2v-chan-tools" }, this.autoBtn, this.fitBtn, this.splitBtn, this.ovBtn));
-    this.cols = h("div", { class: "nd2v-cols" }); ch.append(this.cols);
-    for (const c of this.chans) this.cols.append(this.channelColumn(c));
-    this.side.append(ch);
-    this.ovBox = h("div", { class: "nd2v-section nd2v-ov" }, h("h4", { text: "Overlays" })); this.buildOverlayBox(); this.side.append(this.ovBox);
-    // decor + tools
-    const tools = h("div", { class: "nd2v-section" }, h("h4", { text: "View" }));
-    const row = h("div", { class: "nd2v-row" });
-    row.append(btn("Fit", () => this.fit(true)), btn("1:1", () => this.one(), ""), btn("Save PNG", () => this.savePng()));
-    const sb = h("input", { type: "checkbox" }); sb.checked = !!doc.scalebar.show; sb.addEventListener("change", () => { doc.scalebar.show = sb.checked; this.draw(); });
-    row.append(h("label", {}, sb, " scale bar"));
-    const ts = h("select", { class: "nd2v-num" }); for (const [v, l] of [["elapsed", "elapsed time"], ["clock", "clock"], ["frame", "frame"], ["elapsed_clock", "elapsed + clock"], ["off", "no timestamp"]]) ts.append(h("option", { value: v, text: l }));
-    ts.value = doc.timestamp.mode || "off"; ts.addEventListener("change", () => { doc.timestamp.mode = ts.value; this.draw(); }); row.append(ts);
-    tools.append(row, h("div", { class: "nd2v-note", text: "keys on the image: ← → T · ↑ ↓ Z · PgUp PgDn M · space play · Home fit · 0 one-to-one · S split · wheel zoom · drag pan" }));
-    this.side.append(tools);
-    if (this.compact) { this.gear = btn("⚙", () => el.classList.toggle("controls"), "nd2v-gear"); this.gear.title = "controls"; el.append(this.gear); this.figRead = h("div", { class: "nd2v-fig-readout" }); el.append(this.figRead); }
+    if (!this.compact) {
+      this.side = h("div", { class: "nd2v-side" }); el.append(this.side);
+      const group = new ViewerGroup([this]);
+      const pb = section("Playback"); pb.append(playbackPanel(group, { fps: 10 }).el); this.side.append(pb);
+      const ch = section("Channels"); ch.append(channelsPanel(group).el); this.side.append(ch);
+      const ovHead = btn("▸ Overlays", () => { const on = ovSec.classList.toggle("open"); ovHead.textContent = (on ? "▾ " : "▸ ") + "Overlays"; }, "small flat");
+      const ovSec = h("div", { class: "nd2v-section nd2v-collapsible" }, h("h4", {}, ovHead)); ovSec.append(overlaysPanel(group).el); this.side.append(ovSec);
+      const vw = section("View"); vw.append(viewPanel(group).el); this.side.append(vw);
+    } else {
+      // the ⋯ menu: what this panel can do; the hover ministrip; the readout line
+      this.more = btn("⋯", e => this.moreMenu(e), "nd2v-more"); this.more.title = "what this panel can do"; el.append(this.more);
+      this.mini = h("div", { class: "nd2v-ministrip" }); this.miniPanel = playbackPanel(new ViewerGroup([this]), { compact: true, fps: this.opts.fps }); this.mini.append(this.miniPanel.el); this.stage.append(this.mini);
+      this.figRead = h("div", { class: "nd2v-fig-readout" }); el.append(this.figRead);
+    }
     // stage interaction
     const st = this.stage;
     st.addEventListener("wheel", e => { e.preventDefault(); const r = st.getBoundingClientRect(); this.zoomAt(e.clientX - r.left, e.clientY - r.top, e.deltaY < 0 ? 1.15 : 1 / 1.15); }, { passive: false });
     st.addEventListener("pointerdown", e => { if (e.button !== 0) return; st.setPointerCapture(e.pointerId); this.dragging = { x: e.clientX, y: e.clientY, ox: this.ox, oy: this.oy, moved: false }; st.classList.add("dragging"); st.focus(); });
     st.addEventListener("pointermove", e => { const r = st.getBoundingClientRect(); if (this.dragging) { const dx = e.clientX - this.dragging.x, dy = e.clientY - this.dragging.y; if (Math.abs(dx) + Math.abs(dy) > 2) this.dragging.moved = true; this.ox = this.dragging.ox + dx; this.oy = this.dragging.oy + dy; this.userView = true; this.draw(); } this.onHover(e.clientX - r.left, e.clientY - r.top); });
     st.addEventListener("pointerup", () => { this.dragging = null; st.classList.remove("dragging"); });
-    st.addEventListener("pointerleave", () => { this.hoverPt = null; this.hover.textContent = "hover the image to read a pixel"; this.hover.classList.add("hint"); if (this.figRead) this.figRead.textContent = ""; });
+    st.addEventListener("pointerleave", () => { this.hoverPt = null; this.hover.textContent = "hover the image to read a pixel"; this.hover.classList.add("hint"); if (this.figRead && !this.readoutOn) this.figRead.textContent = ""; });
     st.addEventListener("dblclick", () => this.fit(true));
     st.addEventListener("keydown", e => this.onKey(e));
+    st.addEventListener("contextmenu", e => { if (this.compact) { e.preventDefault(); this.moreMenu(e); } });
   }
-  channelColumn(c) {
-    const col = h("div", { class: "nd2v-col" });
-    const b = h("button", { class: "nd2v-chbtn", text: c.name, title: c.emission_nm ? `${c.name} · emission ${c.emission_nm} nm · right-click for the colour` : `${c.name} · right-click for the colour` });
-    const style = () => { b.style.background = rgbCss(c.rgb, 0.22); b.style.borderColor = rgbCss(c.rgb); b.style.color = rgbCss(c.rgb); b.classList.toggle("off", !c.on); };
-    b.addEventListener("click", () => { c.on = !c.on; style(); this.render(); });
-    b.addEventListener("contextmenu", e => { e.preventDefault(); this.colorMenu(c, e.clientX, e.clientY, style); });
-    const hist = new HistLUT((lo, hi) => { c.lo = lo; c.hi = hi; c.userWindow = true; loIn.value = fmtIntensity(lo); hiIn.value = fmtIntensity(hi); this.render(); }, g => { c.gamma = g; this.render(); });
-    hist.setRange(c.range[0], c.range[1]); hist.setWindow(c.lo, c.hi); hist.setGamma(c.gamma); hist.setTint(c.rgb); this.hists[c.c] = hist;
-    const loIn = numInput(fmtIntensity(c.lo), "any", v => { c.lo = v; c.userWindow = true; hist.setWindow(c.lo, c.hi); this.render(); });
-    const hiIn = numInput(fmtIntensity(c.hi), "any", v => { c.hi = v; c.userWindow = true; hist.setWindow(c.lo, c.hi); this.render(); });
-    loIn.title = "black point (lo)"; hiIn.title = "white point (hi)"; c._inputs = [loIn, hiIn]; c._style = style; style();
-    col.append(b, hist.cv, h("div", { class: "nd2v-lohi" }, loIn, hiIn));
-    return col;
+  moreMenu(e) {
+    const r = this.more ? this.more.getBoundingClientRect() : null;
+    const x = e && e.clientX != null && e.type === "contextmenu" ? e.clientX : (r ? r.left : 0), y = e && e.type === "contextmenu" ? e.clientY : (r ? r.bottom + 2 : 0);
+    const hasOv = ["points", "labels", "tracks", "voxels", "field", "vectors"].some(t => this.ov[t]);
+    const anyFrames = ["m", "t", "z"].some(a => this.shownFrames(a).length > 1);
+    const entries = [
+      ["Playback — scrub and play M / T / Z", () => this.openPanel("playback"), { on: !!this.floats.playback, hint: anyFrames ? "" : "one frame only" }],
+      ["Channels & LUTs — windows, gamma, colours", () => this.openPanel("channels"), { on: !!this.floats.channels }],
+      ["Overlays — layers and their looks", () => this.openPanel("overlays"), { on: !!this.floats.overlays, hint: hasOv ? "" : "this result carries no overlay" }],
+      ["View & export — fit, 1:1, PNG, scale bar, timestamp", () => this.openPanel("view"), { on: !!this.floats.view }],
+      null,
+      ["Pixel readout", () => { this.readoutOn = !this.readoutOn; this.el.classList.toggle("readout", this.readoutOn); if (!this.readoutOn) this.figRead.textContent = ""; }, { on: this.readoutOn }],
+      ["Split channels", () => { this.split = !this.split; this.draw(); }, { on: this.split }],
+      null,
+      ["Fit", () => this.fit(true)], ["1:1", () => this.one()], ["Save PNG", () => this.savePng()],
+    ];
+    popMenu(x, y, this.doc.title, entries);
   }
-  colorMenu(c, x, y, restyle) {
-    document.querySelectorAll(".nd2v-menu").forEach(m => m.remove());
-    const menu = h("div", { class: "nd2v-menu", style: `left:${x}px;top:${y}px` }, h("div", { class: "head", text: `${c.name} colour` }));
-    const pick = rgb => { c.rgb = rgb; restyle(); this.hists[c.c].setTint(rgb); menu.remove(); this.render(); };
-    for (const p of (this.doc.presets || PRESET_FALLBACK.map(([name, rgb]) => ({ name, rgb })))) menu.append(h("div", { onclick: () => pick(p.rgb) }, h("span", { class: "sw", style: `background:${rgbCss(p.rgb)}` }), p.name));
-    const custom = h("input", { type: "color", value: `#${c.rgb.map(v => v.toString(16).padStart(2, "0")).join("")}` }); custom.addEventListener("input", () => pick(hexRgb(custom.value)));
-    menu.append(h("div", {}, custom, "Custom colour…"));
-    const emis = this.doc.channels.find(d => d.c === c.c); if (emis) menu.append(h("div", { onclick: () => pick(emis.rgb.slice()) }, h("span", { class: "sw", style: `background:${rgbCss(emis.rgb)}` }), "Reset to emission colour"));
-    document.body.append(menu);
-    const close = e => { if (!menu.contains(e.target)) { menu.remove(); document.removeEventListener("pointerdown", close, true); } };
-    setTimeout(() => document.addEventListener("pointerdown", close, true), 0);
+  openPanel(kind) {
+    const have = this.floats[kind];
+    if (have && have.isConnected) { have.remove(); delete this.floats[kind]; return null; }
+    const host = this.opts.floatHost || this.el.parentElement || document.body;
+    const panel = PANELS[kind](new ViewerGroup([this]), { fps: this.opts.fps });
+    const card = floatCard(host, `${PANEL_NAMES[kind]} · ${this.doc.title}`, panel.el, this.el.getBoundingClientRect());
+    card.classList.add(`kind-${kind}`);
+    this.floats[kind] = card; if (panel.paint) panel.paint();
+    const mo = new MutationObserver(() => { if (!card.isConnected) { if (this.floats[kind] === card) delete this.floats[kind]; this.listeners = this.listeners.filter(l => l !== panel); mo.disconnect(); } });
+    mo.observe(host, { childList: true });
+    return card;
   }
-  buildOverlayBox() {
-    const box = this.ovBox, ov = this.ov, tabs = h("div", { class: "nd2v-tabs" }), bodies = [];
-    const avail = ["points", "labels", "tracks", "voxels", "field", "vectors"].filter(t => ov[t]);
-    if (!avail.length) { box.append(h("div", { class: "nd2v-note", text: "this result carries no overlay" })); }
-    const show = name => { for (const [n, b, t] of bodies) { b.classList.toggle("on", n === name); t.classList.toggle("on", n === name); } };
-    for (const tab of avail) {
-      const look = this.look[tab], body = h("div", { class: "nd2v-tabbody" }), tb = btn(tab[0].toUpperCase() + tab.slice(1), () => show(tab), "nd2v-tab small");
-      tabs.append(tb); bodies.push([tab, body, tb]);
-      const en = h("input", { type: "checkbox" }); en.checked = !!look.enabled; en.addEventListener("change", () => { look.enabled = en.checked; this.draw(); });
-      body.append(h("div", { class: "nd2v-row" }, h("label", {}, en, ` draw ${tab}`), h("span", { class: "sp" }), h("label", { text: "opacity" }), this.slider(look, "opacity", 0, 100, 1)));
-      const sel = (key, options) => { const s = h("select", { class: "nd2v-num" }); for (const o of options) s.append(h("option", { value: o, text: o })); s.value = look[key]; s.addEventListener("change", () => { look[key] = s.value; this.invalidate(tab); this.draw(); }); return s; };
-      const row = (...kids) => body.append(h("div", { class: "nd2v-row" }, ...kids));
-      if (tab === "points") { row(h("label", { text: "colour by" }), sel("color_mode", ["single", "per_point", "per_z", "per_layer"]), h("label", { text: "size" }), this.slider(look, "unit_px", 1, 8, 0.5)); const zp = h("input", { type: "checkbox" }); zp.checked = !!look.z_project; zp.addEventListener("change", () => { look.z_project = zp.checked; this.draw(); }); row(h("label", {}, zp, " show points from every Z"), h("label", { text: "off-plane opacity" }), this.slider(look, "off_opacity", 0, 100, 1)); if (ov.points.layers) body.append(h("div", { class: "nd2v-note", text: "layers: " + ov.points.layers.join(", ") })); }
-      if (tab === "labels") { row(h("label", { text: "style" }), sel("style", ["outline", "fill", "both"]), h("label", { text: "width" }), this.slider(look, "width", 0.5, 6, 0.5)); const ids = h("input", { type: "checkbox" }); ids.checked = !!look.show_ids; ids.addEventListener("change", () => { look.show_ids = ids.checked; this.draw(); }); row(h("label", {}, ids, " ids"), h("label", { text: "fill opacity" }), this.slider(look, "fill_opacity", 0, 100, 1, () => this.invalidate("labels")), h("label", { text: "colour" }), sel("color_mode", ["per_label", "single"])); body.append(h("div", { class: "nd2v-note", text: `raster: ${ov.labels.layer || "?"}` })); }
-      if (tab === "tracks") { row(h("label", { text: "trail" }), sel("trail", ["all", "past", "window"]), h("label", { text: "window" }), this.slider(look, "window", 1, 50, 1), h("label", { text: "width" }), this.slider(look, "width", 0.5, 6, 0.5)); const fd = h("input", { type: "checkbox" }); fd.checked = !!look.fade; fd.addEventListener("change", () => { look.fade = fd.checked; this.draw(); }); row(h("label", {}, fd, " fade with age"), h("label", { text: "colour" }), sel("color_mode", ["per_track", "single"])); }
-      if (tab === "voxels") { row(h("label", { text: "colour map" }), sel("colormap", Object.keys(this.doc.cmaps || { viridis: 1 })), h("label", { text: "alpha" }), sel("alpha_mode", ["ramp", "flat", "gated"])); const au = h("input", { type: "checkbox" }); au.checked = !!look.clim_auto; const lo = numInput(look.clim_lo, "any", v => { look.clim_lo = v; look.clim_auto = false; au.checked = false; this.invalidate("voxels"); this.draw(); }); const hi = numInput(look.clim_hi, "any", v => { look.clim_hi = v; look.clim_auto = false; au.checked = false; this.invalidate("voxels"); this.draw(); }); au.addEventListener("change", () => { look.clim_auto = au.checked; this.invalidate("voxels"); this.draw(); }); row(h("label", {}, au, " limits from the data"), lo, hi); }
-      if (tab === "field") { row(h("label", { text: "style" }), sel("style", ["smooth", "cells"]), h("label", { text: "colour map" }), sel("colormap", ["auto"].concat(Object.keys(this.doc.cmaps || {})))); const lim = sel("limits", ["series", "frame", "manual"]); const lo = numInput(look.clim_lo, "any", v => { look.clim_lo = v; look.limits = "manual"; lim.value = "manual"; this.invalidate("field"); this.draw(); }); const hi = numInput(look.clim_hi, "any", v => { look.clim_hi = v; look.limits = "manual"; lim.value = "manual"; this.invalidate("field"); this.draw(); }); row(h("label", { text: "limits" }), lim, lo, hi); const cb = h("input", { type: "checkbox" }); cb.checked = !!look.colorbar; cb.addEventListener("change", () => { look.colorbar = cb.checked; this.draw(); }); row(h("label", {}, cb, " colour bar")); body.append(h("div", { class: "nd2v-note", text: `${ov.field.layer} · ${ov.field.label}` })); }
-      if (tab === "vectors") { const au = h("input", { type: "checkbox" }); au.checked = !!look.auto_scale; au.addEventListener("change", () => { look.auto_scale = au.checked; this.draw(); }); row(h("label", {}, au, " auto length"), h("label", { text: "× scale" }), this.slider(look, "scale", 0.1, 10, 0.1), h("label", { text: "every" }), this.slider(look, "every", 1, 20, 1)); row(h("label", { text: "colour" }), sel("color_mode", ["magnitude", "flat"]), h("label", { text: "width" }), this.slider(look, "width", 0.5, 5, 0.5)); }
-      box.append(body);
-    }
-    if (avail.length) { box.insertBefore(tabs, box.children[1]); show(avail[0]); }
-    for (const u of (ov.unsupported || [])) box.append(h("div", { class: "nd2v-note", text: `the ${u} overlay is not drawn in an HTML view` }));
-    for (const n of (ov.notes || [])) box.append(h("div", { class: "nd2v-note", text: n }));
-  }
-  slider(look, key, lo, hi, step, after) { const r = h("input", { class: "nd2v-range", type: "range", min: lo, max: hi, step, value: look[key] }); r.title = `${key}: ${look[key]}`; r.addEventListener("input", () => { look[key] = Number(r.value); r.title = `${key}: ${look[key]}`; if (after) after(); this.draw(); }); return r; }
-  invalidate(tab) { if (tab === "labels") this.labelCache.clear(); else this.rgbaCache.clear(); }
   // ── overlay indexes ──
   indexOverlays() {
     const pts = this.ov.points; if (pts) { this.pointIndex = new Map(); for (let i = 0; i < pts.m.length; i++) { const k = `${pts.m[i]},${pts.t[i]}`; let a = this.pointIndex.get(k); if (!a) { a = []; this.pointIndex.set(k, a); } a.push(i); } }
     const tr = this.ov.tracks; if (tr) { this.tracksByM = new Map(); for (const t of tr.tracks) { let a = this.tracksByM.get(t.m); if (!a) { a = []; this.tracksByM.set(t.m, a); } a.push(t); } }
   }
+  invalidate(tab) { if (tab === "labels") this.labelCache.clear(); else this.rgbaCache.clear(); }
   // ── view transform ──
-  resize() { const dpr = window.devicePixelRatio || 1, W = this.stage.clientWidth, H = this.stage.clientHeight; if (!W || !H) return; this.canvas.width = Math.round(W * dpr); this.canvas.height = Math.round(H * dpr); this.canvas.style.width = W + "px"; this.canvas.style.height = H + "px"; if (!this.userView) this.fit(false); else this.draw(); for (const k in this.hists) this.hists[k].paint(); for (const s of this.strips) s.paint(); }
+  resize() { const dpr = window.devicePixelRatio || 1, W = this.stage.clientWidth, H = this.stage.clientHeight; if (!W || !H) return; this.canvas.width = Math.round(W * dpr); this.canvas.height = Math.round(H * dpr); this.canvas.style.width = W + "px"; this.canvas.style.height = H + "px"; if (!this.userView) this.fit(false); else this.draw(); this.notify("paint"); }
   fit(user) { const W = this.stage.clientWidth, H = this.stage.clientHeight, pw = this.doc.plane.w, ph = this.doc.plane.h; if (!W || !H) return; this.zoom = Math.min(W / pw, H / ph); this.ox = (W - pw * this.zoom) / 2; this.oy = (H - ph * this.zoom) / 2; this.userView = false; if (user) this.userView = false; this.draw(); }
   one() { const W = this.stage.clientWidth, H = this.stage.clientHeight; this.zoomAt(W / 2, H / 2, 1 / this.zoom); }
   zoomAt(x, y, f) { const nz = clamp(this.zoom * f, 0.02, 400); f = nz / this.zoom; this.ox = x - (x - this.ox) * f; this.oy = y - (y - this.oy) * f; this.zoom = nz; this.userView = true; this.draw(); }
@@ -424,12 +600,12 @@ class Viewer {
     if (gen !== this.gen) return;
     this.planes = planes;
     const layers = [];
-    for (const c of on) { const pl = planes[c.c]; if (!pl) continue; if (this.autoOn && !c.userWindow) { [c.lo, c.hi] = autoWindow(pl); if (c._inputs) { c._inputs[0].value = fmtIntensity(c.lo); c._inputs[1].value = fmtIntensity(c.hi); } } const hs = this.hists[c.c]; if (hs) { hs.setWindow(c.lo, c.hi); hs.setGamma(c.gamma); hs.setValues(pl); } layers.push({ data: pl.data, scale: pl.scale, offset: pl.offset, lo: c.lo, hi: c.hi, gamma: c.gamma, rgb: c.rgb }); }
+    for (const c of on) { const pl = planes[c.c]; if (!pl) continue; if (this.autoOn && !c.userWindow) { [c.lo, c.hi] = autoWindow(pl); } layers.push({ data: pl.data, scale: pl.scale, offset: pl.offset, lo: c.lo, hi: c.hi, gamma: c.gamma, rgb: c.rgb }); }
     const w = doc.plane.w, hgt = doc.plane.h; this.buf.width = w; this.buf.height = hgt;
     const ctx = this.buf.getContext("2d"); const img = ctx.createImageData(w, hgt); composite(img.data, w, hgt, layers); ctx.putImageData(img, 0, 0);
     this.paneBufs = {};
     if (this.split && on.length >= 2) for (const c of on) { const pl = planes[c.c]; if (!pl) continue; const cv = document.createElement("canvas"); cv.width = w; cv.height = hgt; const id = cv.getContext("2d").createImageData(w, hgt); composite(id.data, w, hgt, [{ data: pl.data, scale: pl.scale, offset: pl.offset, lo: c.lo, hi: c.hi, gamma: c.gamma, rgb: c.rgb }]); cv.getContext("2d").putImageData(id, 0, 0); this.paneBufs[c.c] = cv; }
-    this.draw(); this.syncStatus(); if (this.hoverPt) this.onHover(this.hoverPt[0], this.hoverPt[1]);
+    this.draw(); this.syncStatus(); this.notify("onRender"); if (this.hoverPt) this.onHover(this.hoverPt[0], this.hoverPt[1]);
   }
   syncStatus() { const d = this.doc; const parts = [d.title, `${d.axes.x} × ${d.axes.y} px`, `m ${this.m + 1}/${d.axes.m} · t ${this.t + 1}/${d.axes.t} · z ${this.z === "max" || this.z === "mean" ? this.z + " projection" : (this.zIndex() + 1) + "/" + d.axes.z}`]; if (d.plane_um) parts.push(`${d.plane_um.toPrecision(3)} µm/px shown`); this.status.textContent = parts.join("  ·  "); }
   draw() {
@@ -518,7 +694,7 @@ class Viewer {
   screenToPlane(sx, sy) { const W = this.stage.clientWidth, H = this.stage.clientHeight, on = this.chans.filter(c => c.on); const n = (this.split && on.length >= 2) ? on.length + 1 : 1; const cols = Math.ceil(Math.sqrt(n)), rows = Math.ceil(n / cols), pw = W / cols, ph = H / rows; const i = Math.min(n - 1, Math.floor(sx / pw) + Math.floor(sy / ph) * cols); const px0 = (i % cols) * pw, py0 = Math.floor(i / cols) * ph, f = n > 1 ? Math.min(pw / W, ph / H) : 1; const z = this.zoom * f, ox = px0 + this.ox * f, oy = py0 + this.oy * f; return [(sx - ox) / z, (sy - oy) / z]; }
   onHover(sx, sy) {
     this.hoverPt = [sx, sy]; const [px, py] = this.screenToPlane(sx, sy); const doc = this.doc, p = doc.plane;
-    if (px < 0 || py < 0 || px >= p.w || py >= p.h) { this.hover.textContent = "hover the image to read a pixel"; this.hover.classList.add("hint"); if (this.figRead) this.figRead.textContent = ""; return; }
+    if (px < 0 || py < 0 || px >= p.w || py >= p.h) { this.hover.textContent = "hover the image to read a pixel"; this.hover.classList.add("hint"); if (this.figRead && !this.readoutOn) this.figRead.textContent = ""; return; }
     const xf = (px + p.x0) / p.sx - 0.5, yf = (py + p.y0) / p.sy - 0.5;   // the node's own pixel grid
     const parts = [`x ${Math.floor(xf + 0.5)}, y ${Math.floor(yf + 0.5)} px`];
     const vals = []; const ix = Math.floor(px), iy = Math.floor(py);
@@ -530,50 +706,191 @@ class Viewer {
     const text = parts.join("  ·  "); this.hover.textContent = text; this.hover.classList.remove("hint"); if (this.figRead) this.figRead.textContent = text;
   }
   onKey(e) {
-    const strip = ax => this.strips.find(s => s.axis === ax); const k = e.key;
-    if (k === "ArrowRight" || k === "ArrowLeft") { const s = strip("t"); if (s) s.step(k === "ArrowRight" ? 1 : -1); }
-    else if (k === "ArrowUp" || k === "ArrowDown") { const s = strip("z"); if (s) s.step(k === "ArrowUp" ? 1 : -1); }
-    else if (k === "PageUp" || k === "PageDown") { const s = strip("m"); if (s) s.step(k === "PageDown" ? 1 : -1); }
-    else if (k === " ") { const s = strip("t"); if (s) s.toggle(); }
+    const k = e.key;
+    if (k === "ArrowRight" || k === "ArrowLeft") this.stepAxis("t", k === "ArrowRight" ? 1 : -1);
+    else if (k === "ArrowUp" || k === "ArrowDown") this.stepAxis("z", k === "ArrowUp" ? 1 : -1);
+    else if (k === "PageUp" || k === "PageDown") this.stepAxis("m", k === "PageDown" ? 1 : -1);
+    else if (k === " ") { const s = this.stripFor("t"); if (s) s.toggle(); }
     else if (k === "Home") this.fit(true); else if (k === "0") this.one();
-    else if (k === "s" || k === "S") this.splitBtn.click(); else return;
+    else if (k === "s" || k === "S") { this.split = !this.split; this.render(); } else return;
     e.preventDefault();
   }
-  savePng() { const cv = this.canvas, a = document.createElement("a"); a.download = `${this.doc.title.replace(/[^\w.-]+/g, "_")}_m${this.m}_t${this.t}_z${this.z}.png`; a.href = cv.toDataURL("image/png"); a.click(); }
+  savePng() { const cv = this.canvas, a = document.createElement("a"); a.download = `${safeName(this.doc.title)}_m${this.m}_t${this.t}_z${this.z}.png`; a.href = cv.toDataURL("image/png"); a.click(); }
 }
+
+// ───────────────────────────── a chart, drawn live ─────────────────────────────
+// The chart's geometry (nodegraph.figure.charts.chart_geometry: marks, texts, legend, colour
+// bar in page millimetres) drawn as SVG in the item's place — the same lines the editor and
+// the PNG export paint — so a legend entry can hide its series, a marker can answer a hover
+// and the values can be downloaded.
+class ChartView {
+  constructor(el, rec, fig, tip) {
+    this.el = el; this.rec = rec; this.g = rec.geometry; this.fig = fig; this.tip = tip; this.hidden = new Set(); this.hoverMark = null;
+    const [x, y, w, hh] = rec.rect_mm;
+    this.svg = svgEl("svg", { viewBox: `${x} ${y} ${w} ${hh}`, preserveAspectRatio: "none", class: "nd2v-chart-svg" });
+    this.svg.style.fontFamily = (fig.page && fig.page.font) === "serif" ? "'DejaVu Serif', Georgia, serif" : "'DejaVu Sans', 'Segoe UI', sans-serif";
+    el.append(this.svg);
+    // the labelled series, in order: legend entry k ↔ labelled[k]
+    this.labelled = (rec.series || []).map((s, i) => (s && s.label ? i : -1)).filter(i => i >= 0);
+    this.draw();
+    el.addEventListener("mousemove", e => this.onMove(e));
+    el.addEventListener("mouseleave", () => { this.tip.style.display = "none"; this.setHover(null); });
+    this.more = btn("⋯", e => this.moreMenu(e), "nd2v-more"); this.more.title = "what this chart can do"; el.append(this.more);
+    el.addEventListener("contextmenu", e => { e.preventDefault(); this.moreMenu(e); });
+  }
+  moreMenu(e) {
+    const r = this.more.getBoundingClientRect();
+    const x = e.type === "contextmenu" ? e.clientX : r.left, y = e.type === "contextmenu" ? e.clientY : r.bottom + 2;
+    const name = safeName(this.fig.title) + "_" + safeName(this.rec.id || "chart");
+    const entries = [];
+    if (this.rec.csv) entries.push(["Download the values (CSV)", () => download(name + ".csv", this.rec.csv, "text/csv")]);
+    entries.push(["Save as SVG", () => { const s = this.svg.cloneNode(true); s.setAttribute("xmlns", SVG_NS); const [, , w, hh] = this.rec.rect_mm; s.setAttribute("width", `${w}mm`); s.setAttribute("height", `${hh}mm`); download(name + ".svg", new XMLSerializer().serializeToString(s), "image/svg+xml"); }]);
+    if (this.labelled.length) { entries.push(null); entries.push(["Show every series", () => { this.hidden.clear(); this.draw(); }, { on: !this.hidden.size }]); for (const i of this.labelled) { const s = this.rec.series[i]; entries.push([s.label, () => this.toggle(i), { on: !this.hidden.has(i) }]); } }
+    popMenu(x, y, (this.g.x.label || this.g.y.label) ? `${this.g.y.label || "y"} vs ${this.g.x.label || "x"}` : "chart", entries);
+  }
+  toggle(i) { if (this.hidden.has(i)) this.hidden.delete(i); else this.hidden.add(i); this.draw(); }
+  col(c) { return c == null ? "none" : String(c); }
+  pt(w) { return `${(w || 0) * PT_MM}`; }
+  draw() {
+    const svg = this.svg, g = this.g; while (svg.firstChild) svg.removeChild(svg.firstChild);
+    this.defs = svgEl("defs"); svg.append(this.defs);
+    const fg = g.fg || "#111";
+    for (const mk of g.marks || []) { if (mk.series != null && this.hidden.has(mk.series)) continue; this.mark(mk, fg); }
+    for (const tx of g.texts || []) this.text(tx);
+    if (g.legend) this.legend(g.legend, fg);
+    if (g.colorbar) this.colorbar(g.colorbar, fg);
+    this.hoverEl = svgEl("circle", { r: 0, fill: "none", stroke: ACCENT, "stroke-width": this.pt(1.2), class: "nd2v-chart-hover" }); svg.append(this.hoverEl);
+  }
+  add(tag, attrs, mk) { const e = svgEl(tag, attrs); if (mk && mk.series != null) e.setAttribute("data-series", mk.series); this.svg.append(e); return e; }
+  path(segs) { return segs.map(([a, b]) => `M${a[0]} ${a[1]}L${b[0]} ${b[1]}`).join(""); }
+  dash(d) { return d === "dashed" ? "1.2 0.8" : d === "dotted" ? "0.3 0.6" : null; }
+  mark(mk, fg) {
+    const k = mk.kind, st = mk.stroke, lw = this.pt(mk.width_pt);
+    if (k === "rect") { const [x, y, w, hh] = mk.rect_mm; this.add("rect", { x, y, width: w, height: hh, fill: this.col(mk.fill), stroke: this.col(st), "stroke-width": lw }, mk); }
+    else if (k === "segments") { this.add("path", { d: this.path(mk.segs_mm || []), stroke: st || fg, "stroke-width": this.pt(mk.width_pt || 0.6), fill: "none", "stroke-linecap": "round" }, mk); }
+    else if (k === "polyline") { const pts = mk.pts_mm || []; if (pts.length >= 2) this.add("polyline", { points: pts.map(p => p.join(",")).join(" "), stroke: st || fg, "stroke-width": this.pt(mk.width_pt || 1), fill: "none", "stroke-linejoin": "round", "stroke-linecap": "round", "stroke-dasharray": this.dash(mk.dash) }, mk); }
+    else if (k === "polygon") { const pts = mk.pts_mm || []; if (pts.length >= 3) this.add("polygon", { points: pts.map(p => p.join(",")).join(" "), stroke: this.col(st), "stroke-width": this.pt(mk.width_pt || 0.5), fill: this.col(mk.fill) }, mk); }
+    else if (k === "markers") {
+      const r = (mk.size_pt || 3) * PT_MM / 2, fills = mk.fills, shape = mk.shape || "circle";
+      (mk.pts_mm || []).forEach((q, i) => { const fill = fills && i < fills.length ? fills[i] : mk.fill; const e = this.marker(shape, q[0], q[1], r, this.col(fill), st ? this.col(st) : null, this.pt(mk.stroke_pt || 0.5), fill || st || fg); e.setAttribute("data-series", mk.series == null ? "" : mk.series); e.setAttribute("data-index", i); e.classList.add("nd2v-mk"); this.svg.append(e); });
+      if (mk.labels) { const pt = (this.fig.page.font_pt || 8) * 0.8; (mk.pts_mm || []).forEach((q, i) => { if (mk.labels[i]) { const t = svgEl("text", { x: q[0] + r * 1.4, y: q[1] - r * 0.8, "font-size": pt * PT_MM, fill: fg }); t.textContent = mk.labels[i]; this.svg.append(t); } }); }
+    }
+    else if (k === "rects") { for (const rc of mk.rects_mm || []) this.add("rect", { x: rc[0], y: rc[1], width: rc[2], height: rc[3], fill: this.col(mk.fill), stroke: this.col(st), "stroke-width": this.pt(mk.width_pt || 0.5) }, mk); }
+    else if (k === "box") {
+      const [x, y, w, hh] = mk.rect_mm; this.add("rect", { x, y, width: w, height: hh, fill: this.col(mk.fill), stroke: st || fg, "stroke-width": this.pt(mk.width_pt || 1) }, mk);
+      const segs = [mk.median_mm].concat(mk.whiskers_mm || [], mk.caps_mm || []); this.add("path", { d: this.path(segs), stroke: st || fg, "stroke-width": this.pt(mk.width_pt || 1), fill: "none" }, mk);
+    }
+    else if (k === "cells") { for (const c of mk.cells || []) { if (c.fill == null) continue; if (c.rect_mm) this.add("rect", { x: c.rect_mm[0], y: c.rect_mm[1], width: c.rect_mm[2], height: c.rect_mm[3], fill: c.fill }, mk); else if (c.pts_mm) this.add("polygon", { points: c.pts_mm.map(p => p.join(",")).join(" "), fill: c.fill }, mk); } }
+    else if (k === "wedge") { for (const wd of mk.wedges || []) { const r1 = wd.r1_mm, a0 = -wd.a0_deg * Math.PI / 180, a1 = -wd.a1_deg * Math.PI / 180; const x0 = wd.cx_mm + r1 * Math.cos(a0), y0 = wd.cy_mm + r1 * Math.sin(a0), x1 = wd.cx_mm + r1 * Math.cos(a1), y1 = wd.cy_mm + r1 * Math.sin(a1); const large = Math.abs(wd.a1_deg - wd.a0_deg) > 180 ? 1 : 0; this.add("path", { d: `M${wd.cx_mm} ${wd.cy_mm}L${x0} ${y0}A${r1} ${r1} 0 ${large} 0 ${x1} ${y1}Z`, fill: this.col(mk.fill), stroke: st || fg, "stroke-width": this.pt(mk.width_pt || 0.4) }, mk); } }
+    else if (k === "rings") { for (const rg of mk.rings || []) this.add("circle", { cx: rg.cx_mm, cy: rg.cy_mm, r: rg.r_mm, fill: "none", stroke: st || "#808080", "stroke-width": this.pt(mk.width_pt || 0.4), "stroke-dasharray": this.dash("dashed") }, mk); }
+    else if (k === "bracket") { const x0 = mk.x0_mm, x1 = mk.x1_mm, y = mk.y_mm, d = mk.drop_mm || 1; this.add("path", { d: `M${x0} ${y + d}L${x0} ${y}L${x1} ${y}L${x1} ${y + d}`, stroke: st || fg, "stroke-width": this.pt(mk.width_pt || 0.6), fill: "none" }, mk); }
+  }
+  marker(shape, x, y, r, fill, stroke, sw, col) {
+    let e;
+    if (shape === "square") e = svgEl("rect", { x: x - r, y: y - r, width: 2 * r, height: 2 * r });
+    else if (shape === "triangle") e = svgEl("polygon", { points: `${x},${y - r} ${x + r},${y + r} ${x - r},${y + r}` });
+    else if (shape === "diamond") e = svgEl("polygon", { points: `${x},${y - r} ${x + r},${y} ${x},${y + r} ${x - r},${y}` });
+    else if (shape === "cross" || shape === "plus") { const d = shape === "plus" ? `M${x - r} ${y}L${x + r} ${y}M${x} ${y - r}L${x} ${y + r}` : `M${x - r} ${y - r}L${x + r} ${y + r}M${x - r} ${y + r}L${x + r} ${y - r}`; e = svgEl("path", { d, stroke: col, "stroke-width": Math.max(0.1, r * 0.45), fill: "none", "stroke-linecap": "round" }); return e; }
+    else e = svgEl("circle", { cx: x, cy: y, r });
+    e.setAttribute("fill", fill); if (stroke) { e.setAttribute("stroke", stroke); e.setAttribute("stroke-width", sw); }
+    return e;
+  }
+  text(tx) {
+    const [hz, vt] = String(tx.anchor || "start").split("_");
+    const e = svgEl("text", { x: tx.x_mm, y: tx.y_mm, "font-size": (tx.pt || 8) * PT_MM, fill: tx.color || "#111", "text-anchor": hz === "middle" ? "middle" : hz === "end" ? "end" : "start", "font-weight": tx.bold ? "700" : "400" });
+    e.style.dominantBaseline = vt === "top" ? "hanging" : vt === "middle" ? "central" : vt === "bottom" ? "text-after-edge" : "alphabetic";
+    if (tx.rotate) e.setAttribute("transform", `rotate(${tx.rotate} ${tx.x_mm} ${tx.y_mm})`);
+    e.textContent = tx.text; e.classList.add("nd2v-chart-text"); if (tx.role) e.setAttribute("data-role", tx.role); this.svg.append(e); return e;
+  }
+  legend(leg, fg) {
+    const [x, y, w, hh] = leg.rect_mm, lh = leg.line_h_mm || 3, pt = leg.pt || 8;
+    if (leg.fill) this.svg.append(svgEl("rect", { x, y, width: w, height: hh, fill: leg.fill, rx: 0.4 }));
+    (leg.entries || []).forEach((e, k) => {
+      const cy = y + 0.6 + k * lh + lh / 2, col = e.color || fg, idx = this.labelled[k], off = idx != null && this.hidden.has(idx);
+      const grp = svgEl("g", { class: "nd2v-leg" + (off ? " off" : ""), style: "cursor:pointer" });
+      grp.append(svgEl("rect", { x: x + 0.3, y: cy - lh / 2, width: w - 0.6, height: lh, fill: "transparent" }));
+      if (e.fill) grp.append(svgEl("rect", { x: x + 0.8, y: cy - lh * 0.3, width: 3, height: lh * 0.6, fill: col }));
+      else if (e.line) grp.append(svgEl("path", { d: `M${x + 0.8} ${cy}L${x + 3.8} ${cy}`, stroke: col, "stroke-width": this.pt(1) }));
+      if (e.marker) grp.append(this.marker(e.marker, x + 2.3, cy, 0.6, col, null, 0, col));
+      const t = svgEl("text", { x: x + 5, y: cy, "font-size": pt * PT_MM, fill: fg }); t.style.dominantBaseline = "central"; t.textContent = e.label; grp.append(t);
+      if (idx != null) { grp.addEventListener("click", ev => { ev.stopPropagation(); this.toggle(idx); }); const tt = svgEl("title"); tt.textContent = off ? "show this series" : "hide this series"; grp.append(tt); }
+      this.svg.append(grp);
+    });
+  }
+  colorbar(cb, fg) {
+    const [x, y, w, hh] = cb.rect_mm, lut = (this.fig.cmaps || {})[cb.cmap] || [[68, 1, 84], [253, 231, 37]];
+    const id = `nd2v-grad-${Math.random().toString(36).slice(2, 8)}`, grad = svgEl("linearGradient", { id, x1: 0, y1: 1, x2: 0, y2: 0 });
+    const n = 32; for (let i = 0; i <= n; i++) { const c = lut[Math.round(i / n * (lut.length - 1))]; grad.append(svgEl("stop", { offset: `${(100 * i / n).toFixed(1)}%`, "stop-color": rgbCss(c) })); }
+    this.defs.append(grad);
+    this.svg.append(svgEl("rect", { x, y, width: w, height: hh, fill: `url(#${id})`, stroke: fg, "stroke-width": this.pt(0.5) }));
+    const pt = (cb.pt || 8) * 0.85; let widest = 0;
+    for (const t of cb.ticks || []) { this.svg.append(svgEl("path", { d: `M${x + w} ${t.pos_mm}L${x + w + 0.6} ${t.pos_mm}`, stroke: fg, "stroke-width": this.pt(0.5) })); const e = svgEl("text", { x: x + w + 0.9, y: t.pos_mm, "font-size": pt * PT_MM, fill: fg }); e.style.dominantBaseline = "central"; e.textContent = t.label; this.svg.append(e); widest = Math.max(widest, String(t.label).length * 0.55 * pt * PT_MM); }
+    if (cb.label) { const lx = x + w + 0.9 + widest + 1.2 + pt * PT_MM, ly = y + hh / 2; const e = svgEl("text", { x: lx, y: ly, "font-size": pt * PT_MM, fill: fg, "text-anchor": "middle", transform: `rotate(90 ${lx} ${ly})` }); e.textContent = cb.label; this.svg.append(e); }
+  }
+  setHover(mk) {
+    this.hoverMark = mk;
+    if (!mk) { this.hoverEl.setAttribute("r", 0); return; }
+    this.hoverEl.setAttribute("cx", mk.p[0]); this.hoverEl.setAttribute("cy", mk.p[1]); this.hoverEl.setAttribute("r", (mk.mk.size_pt || 3) * PT_MM * 0.9);
+  }
+  onMove(e) {
+    const r = this.el.getBoundingClientRect(), [x, y, w, hh] = this.rec.rect_mm, g = this.g;
+    const xmm = x + (e.clientX - r.left) / r.width * w, ymm = y + (e.clientY - r.top) / r.height * hh;
+    const [ax, ay, aw, ah] = g.axes_mm; const inside = xmm >= ax && xmm <= ax + aw && ymm >= ay && ymm <= ay + ah;
+    const xs = Scale(g.x.scale === "category" ? "linear" : g.x.scale, g.x.lim[0], g.x.lim[1], ax, ax + aw), ys = Scale(g.y.scale === "category" ? "linear" : g.y.scale, g.y.lim[0], g.y.lim[1], ay + ah, ay);
+    const fmt = (v, cats) => cats && cats.length ? (cats[Math.round(v)] != null ? cats[Math.round(v)] : "") : fmtIntensity(Number(v.toPrecision(4)));
+    let best = null;
+    for (const mk of g.marks || []) { if (mk.kind !== "markers" || !["series", "means"].includes(mk.role) || this.hidden.has(mk.series)) continue; (mk.pts_mm || []).forEach((p, k) => { const d = Math.hypot(p[0] - xmm, p[1] - ymm); if (d <= 1.5 && (!best || d < best.d)) best = { d, mk, k, p }; }); }
+    let text = "";
+    if (best) { const s = (this.rec.series || [])[best.mk.series]; const label = s && s.label ? `${s.label}  ·  ` : ""; text = `${label}${g.x.label || "x"} = ${fmt(xs.fromMm(best.p[0]), g.x.categories)}   ${g.y.label || "y"} = ${fmt(ys.fromMm(best.p[1]), g.y.categories)}`; const row = s && s.rows && s.rows[best.k]; if (row) { const parts = String(row).split(","); if (parts.length === 5 && parts[2]) text += `   object ${parts[2]}`; } }
+    else if (inside) text = `${g.x.label || "x"} = ${fmt(xs.fromMm(xmm), g.x.categories)}   ${g.y.label || "y"} = ${fmt(ys.fromMm(ymm), g.y.categories)}`;
+    this.setHover(best);
+    if (!text) { this.tip.style.display = "none"; return; }
+    this.tip.textContent = text; this.tip.style.display = "block"; this.tip.style.left = `${e.pageX + 12}px`; this.tip.style.top = `${e.pageY + 12}px`;
+  }
+}
+ND2V.ChartView = ChartView;
 
 // ───────────────────────────── mounting ─────────────────────────────
 ND2V.mount = function (el, doc, opts) { return new Viewer(el, doc, opts); };
 ND2V.mountFigure = function (container, fig) {
   const W = fig.page.width_mm, H = fig.page.height_mm, store = new PlaneStore(480e6), viewers = {};
   const pct = (v, total) => `${(100 * v / total).toFixed(4)}%`;
+  const place = (el, rect) => { const [x, y, w, hh] = rect; el.style.left = pct(x, W); el.style.top = pct(y, H); el.style.width = pct(w, W); el.style.height = pct(hh, H); };
   const groups = fig.links || [];
-  const onFrame = (v, axis, value) => { for (const g of groups) if (g.includes(v.figId)) for (const other of g) if (other !== v.figId && viewers[other]) viewers[other].setFrame({ [axis]: value }); };
+  // cursor groups (twins, popouts with their parent, cursor followers): one scrubs, the
+  // others follow — a follower is told from a link, so it does not tell its own group back
+  const onFrame = (v, f) => { for (const g of groups) if (g.includes(v.figId)) for (const other of g) if (other !== v.figId && viewers[other]) viewers[other].setFrame(f, true); };
+  const sheet = container.parentElement && container.parentElement.classList.contains("nd2v-sheet") ? container.parentElement : container;
   for (const [id, view] of Object.entries(fig.views || {})) {
-    const [x, y, w, hh] = view.rect_mm; const item = h("div", { class: "nd2v-fig-item", style: `left:${pct(x, W)};top:${pct(y, H)};width:${pct(w, W)};height:${pct(hh, H)}` });
-    container.append(item); const v = new Viewer(item, view.doc, { compact: true, store, onFrame }); v.figId = id; viewers[id] = v;
+    const item = h("div", { class: "nd2v-fig-item" }); place(item, view.rect_mm);
+    container.append(item); const v = new Viewer(item, view.doc, { compact: true, store, onFrame, floatHost: sheet, fps: view.fps }); v.figId = id; viewers[id] = v;
     if (view.letter) item.append(h("div", { class: "nd2v-letter", text: view.letter }));
   }
   const letterPx = () => { const px = container.clientWidth * ((fig.page.font_pt || 8) * 1.25 / 72 * 25.4) / W; container.querySelectorAll(".nd2v-letter").forEach(e => { e.style.fontSize = `${Math.max(9, px)}px`; }); };
   new ResizeObserver(letterPx).observe(container); letterPx();
   const tip = h("div", { class: "nd2v-tip" }); document.body.append(tip);
+  const charts = {};
   for (const [id, ch] of Object.entries(fig.charts || {})) {
-    const [x, y, w, hh] = ch.rect_mm, g = ch.geometry; if (!g) continue;
-    const el = h("div", { class: "nd2v-chart", style: `left:${pct(x, W)};top:${pct(y, H)};width:${pct(w, W)};height:${pct(hh, H)}` }); container.append(el);
-    el.addEventListener("mousemove", e => {
-      const r = el.getBoundingClientRect(); const xmm = x + (e.clientX - r.left) / r.width * w, ymm = y + (e.clientY - r.top) / r.height * hh;
-      const [ax, ay, aw, ah] = g.axes_mm; const inside = xmm >= ax && xmm <= ax + aw && ymm >= ay && ymm <= ay + ah;
-      const xs = Scale(g.x.scale === "category" ? "linear" : g.x.scale, g.x.lim[0], g.x.lim[1], ax, ax + aw), ys = Scale(g.y.scale === "category" ? "linear" : g.y.scale, g.y.lim[0], g.y.lim[1], ay + ah, ay);
-      const fmt = (v, cats) => cats && cats.length ? (cats[Math.round(v)] != null ? cats[Math.round(v)] : "") : fmtIntensity(Number(v.toPrecision(4)));
-      let best = null; for (const mk of g.marks || []) { if (mk.kind !== "markers" || !["series", "means"].includes(mk.role)) continue; (mk.pts_mm || []).forEach((p, k) => { const d = Math.hypot(p[0] - xmm, p[1] - ymm); if (d <= 1.5 && (!best || d < best.d)) best = { d, mk, k, p }; }); }
-      let text = "";
-      if (best) { const s = (ch.series || [])[best.mk.series]; const label = s && s.label ? `${s.label}: ` : ""; text = `${label}x = ${fmt(xs.fromMm(best.p[0]), g.x.categories)}, y = ${fmt(ys.fromMm(best.p[1]), g.y.categories)}`; }
-      else if (inside) text = `x = ${fmt(xs.fromMm(xmm), g.x.categories)}, y = ${fmt(ys.fromMm(ymm), g.y.categories)}`;
-      if (!text) { tip.style.display = "none"; return; }
-      tip.textContent = text; tip.style.display = "block"; tip.style.left = `${e.pageX + 12}px`; tip.style.top = `${e.pageY + 12}px`;
-    });
-    el.addEventListener("mouseleave", () => { tip.style.display = "none"; });
+    if (!ch.geometry) continue;
+    const el = h("div", { class: "nd2v-chart" }); place(el, ch.rect_mm); container.append(el);
+    charts[id] = new ChartView(el, Object.assign({ id }, ch), fig, tip);
   }
-  return viewers;
+  // the panels placed on the page: each built once for the group of items it drives
+  const panels = {};
+  for (const [id, pn] of Object.entries(fig.panels || {})) {
+    const el = h("div", { class: `nd2v-pagepanel kind-${pn.kind}` }); place(el, pn.rect_mm);
+    const group = new ViewerGroup((pn.items || []).map(i => viewers[i]));
+    const title = pn.title || PANEL_NAMES[pn.kind] || pn.kind;
+    const head = h("div", { class: "nd2v-pagepanel-head" }, h("span", { class: "t", text: title }), h("span", { class: "sp" }));
+    const sub = group.viewers.length ? group.viewers.map(v => v.doc.title).join(" · ") : "not linked";
+    head.append(h("span", { class: "sub", text: sub }));
+    el.append(head);
+    const body = h("div", { class: "nd2v-pagepanel-body" }); el.append(body);
+    const panel = (PANELS[pn.kind] || playbackPanel)(group, { axes: pn.axes, fps: pn.fps });
+    body.append(panel.el);
+    container.append(el); if (panel.paint) panel.paint();
+    panels[id] = { el, group, panel };
+  }
+  return { viewers, charts, panels };
 };
 })();

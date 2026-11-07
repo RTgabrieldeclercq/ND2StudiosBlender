@@ -36,10 +36,10 @@ import shutil
 import threading
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from PySide6.QtCore import QObject, QPointF, QRectF, Qt, QTimer, Signal
-from PySide6.QtWidgets import (QComboBox, QHBoxLayout, QLabel, QMenu, QPushButton, QSizePolicy,
-                               QSpinBox, QSplitter, QStackedWidget, QToolButton, QVBoxLayout,
-                               QWidget)
+from PySide6.QtCore import QObject, QPoint, QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtWidgets import (QComboBox, QFrame, QHBoxLayout, QLabel, QMenu, QPushButton,
+                               QSizePolicy, QSpinBox, QSplitter, QStackedWidget, QToolButton,
+                               QVBoxLayout, QWidget)
 
 from nodegraph.figure import bind as B
 from nodegraph.figure import bundle as FB
@@ -51,9 +51,11 @@ from nodelab_v2 import theme as T
 from nodelab_v2.figure_editor import charts_data as CD
 from nodelab_v2.figure_editor import links as LK
 from nodelab_v2.figure_editor import render as R
-from nodelab_v2.figure_editor.items import (ChartItem, ColorbarItem, FigureItem, HistogramItem,
-                                            ImageItem, LeaderItem, LegendItem, MeasureLineItem,
-                                            MontageItem, ScaleBarItem, TableItem, make_item)
+from nodelab_v2.figure_editor.chart_popover import ChartPopover
+from nodelab_v2.figure_editor.items import (PANEL_TITLES, ChartItem, ColorbarItem, FigureItem,
+                                            HistogramItem, ImageItem, LeaderItem, LegendItem,
+                                            LinkItem, MeasureLineItem, MontageItem, PanelItem,
+                                            ScaleBarItem, TableItem, make_item)
 from nodelab_v2.figure_editor.preview import HtmlPreview
 from nodelab_v2.figure_editor.properties import PropertiesPanel, get_path, set_path
 from nodelab_v2.figure_editor.scene import MM, FigureScene, FigureView, mm, to_mm
@@ -85,6 +87,8 @@ QPushButton:hover, QToolButton:hover {{ border-color:{h(T.ACCENT)}; }}
 QPushButton:disabled, QToolButton:disabled {{ color:{h(T.MUTED)}; }}
 QComboBox, QSpinBox {{ background:{h(T.BODY)}; color:{h(T.INK)}; border:1px solid {h(T.BORDER)};
   border-radius:6px; padding:2px 6px; }}
+QToolButton:checked {{ background:{h(T.ACCENT_DIM)}; border-color:{h(T.ACCENT)}; }}
+QFrame#barSep {{ background:{h(T.BORDER)}; border:none; margin:3px 4px; }}
 QSplitter::handle {{ background:{h(T.BORDER)}; }}
 """
 
@@ -146,11 +150,15 @@ class FigureEditorPanel(QWidget):
 
     #: the panel's page or selection changed — the window syncs its inspector / status
     selection_changed = Signal()
+    #: the document was rebuilt (a commit, undo, a load) — a popover re-reads its fields
+    document_changed = Signal()
 
     def __init__(self, host: Any, parent: Optional[QWidget] = None, *,
                  side_panels: bool = True) -> None:
         super().__init__(parent)
         self._host = host
+        self._links: Dict[Tuple[str, str], LinkItem] = {}   # (panel id, image id) → connector
+        self._popover: Optional[ChartPopover] = None
         #: the Sources and Properties panels sit in this panel's own splitter (headless use,
         #: the figure render); the window passes False and homes them in its docks — the
         #: Analysis workspace (2026-11-05), where the page owns the whole centre
@@ -210,12 +218,13 @@ class FigureEditorPanel(QWidget):
         self._redo_btn.clicked.connect(self.redo)
         bar.addWidget(self._undo_btn)
         bar.addWidget(self._redo_btn)
+        bar.addWidget(self._separator())
         self._compute_btn = QPushButton("Compute sources")
         self._compute_btn.setToolTip("Pull every source this figure reads that is not in hand "
                                      "— nothing is computed until you ask")
         self._compute_btn.clicked.connect(self.compute_sources)
         bar.addWidget(self._compute_btn)
-        bar.addSpacing(10)
+        bar.addWidget(self._separator())
         self._cursor_spins: Dict[str, QSpinBox] = {}
         for ax, label in (("m", "M"), ("t", "T"), ("z", "Z")):
             lab = QLabel(label)
@@ -228,7 +237,7 @@ class FigureEditorPanel(QWidget):
             sp.valueChanged.connect(lambda v, a=ax: self._set_cursor(a, v))
             bar.addWidget(sp)
             self._cursor_spins[ax] = sp
-        bar.addSpacing(10)
+        bar.addWidget(self._separator())
         self._style_combo = QComboBox()
         for s in S.STYLES:
             self._style_combo.addItem(s, s)
@@ -249,24 +258,27 @@ class FigureEditorPanel(QWidget):
         self._status.setProperty("role", "muted")
         self._status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         bar.addWidget(self._status, 1)
-        # the interactive export, first-class (2026-11-05): one click writes it, Preview
-        # shows it in the page's place
+        bar.addWidget(self._separator())
+        # the interactive export, first-class (2026-11-05): Preview shows it in the page's
+        # place, one click writes it
+        self._preview_btn = QToolButton()
+        self._preview_btn.setText("▶ Preview")
+        self._preview_btn.setCheckable(True)
+        self._preview_btn.setToolTip("Show the page as its interactive HTML export, here in "
+                                     f"its place (images at {PREVIEW_PX} px, built in seconds) "
+                                     "— the panels drive their images, the charts answer a "
+                                     "hover, exactly what a reader will get; press again or ✕ "
+                                     "to come back to the page. Off while you edit, so the "
+                                     "links between panels and images stay visible.")
+        self._preview_btn.toggled.connect(self._on_preview_toggled)
+        bar.addWidget(self._preview_btn)
         self._html_btn = QPushButton("Interactive HTML")
         self._html_btn.setToolTip("Write this page as one self-contained HTML file with every "
                                   "image live — the reader scrubs T / Z / M, re-windows, "
                                   "toggles the layers and reads pixels in any browser, no "
-                                  "server, no app")
+                                  "server, no app; a ⋯ on every panel lists what it can do")
         self._html_btn.clicked.connect(lambda: self.export_dialog("html"))
         bar.addWidget(self._html_btn)
-        self._preview_btn = QToolButton()
-        self._preview_btn.setText("Preview")
-        self._preview_btn.setCheckable(True)
-        self._preview_btn.setToolTip("Show the page as its interactive HTML export, here in "
-                                     f"its place (images at {PREVIEW_PX} px, built in seconds) "
-                                     "— scrub and re-window what a reader will get; press "
-                                     "again or ✕ to come back to the page")
-        self._preview_btn.toggled.connect(self._on_preview_toggled)
-        bar.addWidget(self._preview_btn)
         self._export_btn = QPushButton("Export ▾")
         menu = QMenu(self._export_btn)
         for fmt, text in (("png", "PNG at the page dpi"), ("tiff", "TIFF at the page dpi"),
@@ -322,6 +334,10 @@ class FigureEditorPanel(QWidget):
         self.scene.geometry_edited.connect(self._on_geometry_edited)
         self.scene.key_action.connect(self._on_key)
         self.scene.changed.connect(lambda _r: self._update_leaders())
+        self.scene.item_double_clicked.connect(self._on_item_double_clicked)
+        self.scene.link_dropped.connect(self.link_panel)
+        self.scene.link_context.connect(self._on_link_context)
+        self.scene.context_requested.connect(self._on_context_menu)
         self.view.region_dragged.connect(self._on_region_dragged)
         self.view.source_dropped.connect(self._on_source_dropped)
         self.view.column_dropped.connect(self._on_column_dropped)
@@ -330,12 +346,21 @@ class FigureEditorPanel(QWidget):
         self.sources_panel.layer_activated.connect(self._on_layer_activated)
         self.restyle()
 
+    @staticmethod
+    def _separator() -> QFrame:
+        f = QFrame()
+        f.setFrameShape(QFrame.VLine)
+        f.setObjectName("barSep")
+        f.setFixedWidth(1)
+        return f
+
     # ── host protocol ──────────────────────────────────────────────────────────
     def bound(self) -> Optional[str]:
         return self._pid
 
     def bind(self, page_id: Optional[str]) -> None:
         """Show ``page_id``'s figure (``None`` unbinds)."""
+        self.close_popover()
         if self.preview_active():
             self.set_preview(False)          # a preview is of one page
         if self._fig is not None:
@@ -1316,6 +1341,232 @@ class FigureEditorPanel(QWidget):
         return self.add_item("histogram", [r[0] + r[2] + 2.0, r[1] + r[3] - 12.0],
                              [min(30.0, r[2]), 12.0], of={"item": item_id, "channel": channel})
 
+    # ── the interactive panels (2026-11-07) ────────────────────────────────────
+    PANEL_SIZES = {"playback": (52.0, 16.0), "channels": (52.0, 24.0), "overlays": (46.0, 16.0),
+                   "view": (46.0, 11.0)}
+
+    def add_panel(self, kind: str = "playback", targets: Optional[Sequence[str]] = None,
+                  pos_mm: Optional[Sequence[float]] = None, *,
+                  axes: Sequence[str] = ("m", "t", "z")) -> str:
+        """A control panel of the interactive page — Playback, Channels & LUTs, Overlays or
+        View — placed on the page and, when ``targets`` names images, driving them
+        (one ``drive`` link). On the HTML page the panel is live in this rect; the PNG and
+        PDF exports leave the rect empty."""
+        kind = kind if kind in S.PANEL_KINDS else "playback"
+        w, h = self.PANEL_SIZES.get(kind, (50.0, 16.0))
+        targets = [t for t in (targets or []) if t in self._items
+                   and self._items[t].spec.get("kind") == "image"]
+        if pos_mm is None and targets:
+            r = S.item(self._doc, targets[0])["rect_mm"]
+            pos_mm = [r[0], r[1] + r[3] + 2.0]
+        pos = list(pos_mm) if pos_mm else self._free_pos(w, h)
+        iid = self._new_item_id(kind)
+        item = {"id": iid, "kind": "panel", "rect_mm": [pos[0], pos[1], w, h],
+                "panel": {"kind": kind, "title": "", "axes": list(axes), "fps": 10.0}}
+
+        def mut(dd):
+            dd.setdefault("items", []).append(item)
+            if targets:
+                dd.setdefault("links", []).append({"kind": "drive", "panel": iid,
+                                                   "items": list(targets)})
+        self.commit(_mutated(self._doc, mut))
+        self.select([iid])
+        return iid
+
+    def link_panel(self, panel_id: str, image_id: str) -> bool:
+        """Make panel ``panel_id`` drive image ``image_id`` (added to its drive link, which
+        is created when the panel had none). ``False`` when either is not what it must be."""
+        try:
+            pn, im = S.item(self._doc, panel_id), S.item(self._doc, image_id)
+        except KeyError:
+            return False
+        if pn.get("kind") != "panel" or im.get("kind") != "image":
+            self._status.setText("a panel links to image items only")
+            return False
+        if image_id in S.panel_targets(self._doc, panel_id):
+            return True
+
+        def mut(dd):
+            ln = S.drive_link(dd, panel_id)
+            if ln is None:
+                dd.setdefault("links", []).append({"kind": "drive", "panel": panel_id,
+                                                   "items": [image_id]})
+            else:
+                ln["items"] = list(ln.get("items") or []) + [image_id]
+        ok = self.commit(_mutated(self._doc, mut))
+        if ok:
+            self._status.setText(f"{panel_id} drives {', '.join(S.panel_targets(self._doc, panel_id))}")
+        return ok
+
+    def unlink_panel(self, panel_id: str, image_id: str) -> bool:
+        """Stop ``panel_id`` driving ``image_id``; the link goes when it names nobody."""
+        if image_id not in S.panel_targets(self._doc, panel_id):
+            return False
+
+        def mut(dd):
+            ln = S.drive_link(dd, panel_id)
+            if ln is None:
+                return
+            ln["items"] = [t for t in ln.get("items") or [] if t != image_id]
+            if not ln["items"]:
+                dd["links"] = [l for l in dd.get("links", []) if l is not ln]
+        return self.commit(_mutated(self._doc, mut))
+
+    def _on_link_context(self, panel_id: str, image_id: str, pos: Any) -> None:
+        menu = QMenu(self)
+        menu.addAction(f"Unlink {image_id} from {panel_id}",
+                       lambda: self.unlink_panel(panel_id, image_id))
+        menu.exec(pos if isinstance(pos, QPoint) else pos.toPoint())
+
+    # ── the context menu (2026-11-07) ──────────────────────────────────────────
+    def context_menu_for(self, item_id: str = "") -> QMenu:
+        """The right-click menu of an item (or of the page when ``item_id`` is blank):
+        what the Figure widgets and the Properties buttons offer, by kind, plus linking to
+        a panel, stacking, duplicate and delete."""
+        menu = QMenu(self)
+        doc = self._doc
+        it = None
+        if item_id:
+            try:
+                it = S.item(doc, item_id)
+            except KeyError:
+                it = None
+        if it is None:
+            add = menu.addMenu("Add")
+            add.addAction("Text", lambda: self.add_item("text", text="Text"))
+            add.addAction("Letter", lambda: self.add_item("letter", text=self._next_letter()))
+            add.addAction("Box", lambda: self.add_item("shape"))
+            add.addAction("Arrow", lambda: self.add_item("arrow"))
+            add.addSeparator()
+            for kind, title in PANEL_TITLES.items():
+                add.addAction(f"{title} panel", lambda k=kind: self.add_panel(k))
+            menu.addSeparator()
+            menu.addAction("Fit the page", self.view.fit_page)
+            menu.addAction("1:1", self.view.zoom_1)
+            menu.addAction("Select all", lambda: self._on_key("select_all", None))
+            menu.addAction("Re-letter panels", self.reletter)
+            menu.addSeparator()
+            menu.addAction("▶ Preview the interactive page", lambda: self.set_preview(True))
+            return menu
+        kind = str(it.get("kind"))
+        iid = item_id
+        ids = self.selected_ids() or [iid]
+        if kind == "image":
+            menu.addAction("Zoom-in (popout of the centre)",
+                           lambda: self.add_popout(iid, (0.3, 0.7, 0.3, 0.7)))
+            menu.addAction("Twin", lambda: self.add_twin(iid))
+            menu.addAction("Colour bar", lambda: self.add_colorbar_for(iid))
+            menu.addAction("Histogram", lambda: self.add_histogram_for(iid))
+            menu.addAction("Legend", lambda: self.add_legend_for(iid))
+            menu.addAction("Movie…", lambda: self.make_movie(iid))
+            menu.addSeparator()
+            link = menu.addMenu("Link to a panel")
+            have = S.panels_of(doc, iid)
+            panels = [p for p in doc.get("items", []) if p.get("kind") == "panel"]
+            for p in panels:
+                pk = str((p.get("panel") or {}).get("kind") or "panel")
+                act = link.addAction(f"{PANEL_TITLES.get(pk, pk)}  ·  {p['id']}")
+                act.setCheckable(True)
+                act.setChecked(p["id"] in have)
+                act.toggled.connect(lambda on, pid=p["id"]: self.link_panel(pid, iid) if on
+                                    else self.unlink_panel(pid, iid))
+            if panels:
+                link.addSeparator()
+            for pk, title in PANEL_TITLES.items():
+                link.addAction(f"New {title} panel", lambda k=pk: self.add_panel(k, [iid]))
+            imgs = [i for i in ids if S.item(doc, i).get("kind") in ("image", "montage")]
+            if len(imgs) >= 2:
+                menu.addAction("Share display range", lambda: self.share_lut(imgs))
+        elif kind == "montage":
+            menu.addAction("Colour bar", lambda: self.add_colorbar_for(iid))
+            menu.addAction("Legend", lambda: self.add_legend_for(iid))
+        elif kind == "chart":
+            menu.addAction("Edit the X axis…", lambda: self.open_chart_popover(iid, "x_axis"))
+            menu.addAction("Edit the Y axis…", lambda: self.open_chart_popover(iid, "y_axis"))
+            menu.addAction("Title & kind…", lambda: self.open_chart_popover(iid, "title"))
+            menu.addAction("Legend & series…", lambda: self.open_chart_popover(iid, "legend"))
+            menu.addAction("Plot…", lambda: self.open_chart_popover(iid, "plot"))
+            if not (it.get("chart") or {}).get("data"):
+                menu.addAction("Filter / summarise", lambda: self.promote_chart_data(iid))
+        elif kind == "panel":
+            targets = S.panel_targets(doc, iid)
+            link = menu.addMenu("Drives")
+            images = [i for i in doc.get("items", []) if i.get("kind") == "image"]
+            for im in images:
+                act = link.addAction(f"{im.get('letter') or ''} {im['id']}".strip())
+                act.setCheckable(True)
+                act.setChecked(im["id"] in targets)
+                act.toggled.connect(lambda on, tid=im["id"]: self.link_panel(iid, tid) if on
+                                    else self.unlink_panel(iid, tid))
+            if not images:
+                link.addAction("no image on the page").setEnabled(False)
+            change = menu.addMenu("Panel kind")
+            for pk, title in PANEL_TITLES.items():
+                act = change.addAction(title)
+                act.setCheckable(True)
+                act.setChecked((it.get("panel") or {}).get("kind") == pk)
+                act.triggered.connect(lambda _=False, k=pk: self.edit_item(iid, "panel.kind", k))
+        elif kind == "table":
+            menu.addAction("Fit to content", lambda: self.fit_table(iid))
+        menu.addSeparator()
+        menu.addAction("Bring to front", lambda: self.restack(ids, "front"))
+        menu.addAction("Send to back", lambda: self.restack(ids, "back"))
+        menu.addAction("Duplicate", lambda: self.duplicate_items(ids))
+        menu.addAction("Delete", lambda: self.delete_items(ids))
+        return menu
+
+    def _on_context_menu(self, item_id: str, pos: Any) -> None:
+        self.context_menu_for(item_id).exec(pos if isinstance(pos, QPoint) else pos.toPoint())
+
+    def restack(self, ids: Sequence[str], where: str) -> None:
+        """``front``: above every other item; ``back``: under every other item."""
+        zs = [int(it.get("z", 0) or 0) for it in self._doc.get("items", [])
+              if it["id"] not in ids]
+        z = (max(zs) + 1) if where == "front" and zs else (min(zs) - 1) if zs else 0
+
+        def mut(dd):
+            for it in dd.get("items", []):
+                if it["id"] in ids:
+                    it["z"] = z
+        self.commit(_mutated(self._doc, mut))
+
+    # ── the chart popover (2026-11-07) ─────────────────────────────────────────
+    def _on_item_double_clicked(self, item_id: str, region: str) -> None:
+        try:
+            kind = S.item(self._doc, item_id).get("kind")
+        except KeyError:
+            return
+        if kind == "chart":
+            self.open_chart_popover(item_id, region or "plot")
+        elif kind == "panel":
+            self._on_context_menu(item_id, self.view.mapToGlobal(
+                self.view.mapFromScene(self._items[item_id].sceneBoundingRect().center())))
+
+    def open_chart_popover(self, item_id: str, region: str = "plot",
+                           pos: Optional[QPoint] = None) -> Optional[ChartPopover]:
+        """Open the in-place editor of a chart's ``region`` (``x_axis`` / ``y_axis`` /
+        ``title`` / ``legend`` / ``plot``) beside the pointer (or ``pos``)."""
+        self.close_popover()
+        try:
+            if S.item(self._doc, item_id).get("kind") != "chart":
+                return None
+        except KeyError:
+            return None
+        self.select([item_id])
+        pop = ChartPopover(self, item_id, region)
+        self._popover = pop
+        from PySide6.QtGui import QCursor
+        pop.show_at(pos if pos is not None else QCursor.pos())
+        return pop
+
+    def close_popover(self) -> None:
+        pop, self._popover = self._popover, None
+        if pop is not None:
+            try:
+                pop.close()
+            except RuntimeError:
+                pass
+
     def share_lut(self, ids: Sequence[str]) -> None:
         """One display window per channel across ``ids``: the first leads, the others'
         channels become ``shared`` and a LUT-share link records the group."""
@@ -1442,6 +1693,10 @@ class FigureEditorPanel(QWidget):
                         if len(rest) >= 2:
                             ln = dict(ln, items=rest)
                             keep.append(ln)
+                    elif ln.get("kind") == "drive" and ln.get("panel") not in ids:
+                        rest = [i for i in ln.get("items", []) if i not in ids]
+                        if rest:                 # the panel stays, driving the rest
+                            keep.append(dict(ln, items=rest))
                     continue
                 keep.append(ln)
             dd["links"] = keep
@@ -1557,6 +1812,17 @@ class FigureEditorPanel(QWidget):
                     it.apply_spec(spec, style)
                 if iid in selected:
                     it.setSelected(True)
+            # the connectors of drive links (2026-11-07): panel port → image
+            drives = {(str(ln["panel"]), str(t)) for ln in self._doc.get("links", [])
+                      if ln.get("kind") == "drive" for t in (ln.get("items") or [])}
+            for key in list(self._links):
+                if key not in drives:
+                    self.scene.removeItem(self._links.pop(key))
+            for key in drives:
+                if key not in self._links:
+                    con = LinkItem(*key)
+                    self._links[key] = con
+                    self.scene.addItem(con)
             # leaders of zoom links
             pairs = {(str(ln["parent"]), str(ln["child"])) for ln in LK.zoom_links(self._doc)}
             for key in list(self._leaders):
@@ -1585,10 +1851,12 @@ class FigureEditorPanel(QWidget):
             self._redo_btn.setEnabled(bool(self._redo))
         finally:
             self._rebuilding = False
+        self._update_leaders()
         self.props.rebuild()
         self._sync_status()
         if self.preview_active():
             self.preview.set_stale(True)     # the page changed under the preview
+        self.document_changed.emit()
 
     def _style_combo_count(self) -> int:
         return self._style_combo.count()
@@ -2028,10 +2296,77 @@ class FigureEditorPanel(QWidget):
                     item.set_entries(self._legend_entries(src, r))
                 else:
                     item.set_entries([], "legend: pick an image")
+            elif isinstance(item, PanelItem):
+                item.set_state(**self._panel_state(iid))
+
+    def _panel_state(self, panel_id: str) -> Dict[str, Any]:
+        """What a panel item paints: the axes of the images it drives (the largest of
+        each), the page cursor, the leader's channels with their windows and a coarse
+        histogram, the overlay tabs the leader draws."""
+        targets = S.panel_targets(self._doc, panel_id)
+        axes = {"m": 1, "t": 1, "z": 1}
+        channels: List[Dict[str, Any]] = []
+        tabs: List[str] = []
+        for k, tid in enumerate(targets):
+            if tid not in self._items:
+                continue
+            img = S.effective_image(self._doc, tid)
+            env = self._envs.get(str(img.get("source") or ""))
+            d = describe_envelope(env)
+            for ax in axes:
+                axes[ax] = max(axes[ax], int((d.get("axes") or {}).get(ax, 1) or 1))
+            if k == 0:
+                names = d.get("channel_names") or []
+                r = self._renders.get(tid, (None, None))[1]
+                rend = r if isinstance(r, R.Rendered) else None
+                for ch in img.get("channels") or []:
+                    c = int(ch.get("c", 0))
+                    rec: Dict[str, Any] = {"c": c, "name": ch.get("label") or (
+                        names[c] if c < len(names) and names[c] else f"ch{c + 1}"),
+                        "rgb": R._hex_rgb(ch.get("rgb")), "gamma": float(ch.get("gamma") or 1.0)}
+                    if rend is not None and c in rend.clims:
+                        lo, hi = rend.clims[c]
+                        rec.update(lo=float(lo), hi=float(hi), rgb=rend.colors.get(c, rec["rgb"]),
+                                   gamma=float(rend.gammas.get(c, rec["gamma"])))
+                        plane = rend.planes.get(c)
+                        if plane is not None and plane.size:
+                            import numpy as _np
+                            sub = _np.asarray(plane, dtype=float)
+                            step = max(1, int(_np.sqrt(sub.size / 20000)))
+                            sub = sub[::step, ::step]
+                            sub = sub[_np.isfinite(sub)]
+                            if sub.size:
+                                vmin, vmax = float(sub.min()), float(max(sub.max(), hi, lo))
+                                if vmax <= vmin:
+                                    vmax = vmin + 1.0
+                                counts, _e = _np.histogram(sub, bins=32, range=(vmin, vmax))
+                                counts = _np.log1p(counts.astype(float))
+                                if counts.max() > 0:
+                                    counts /= counts.max()
+                                rec["counts"] = counts.tolist()
+                                rec["lo_frac"] = (lo - vmin) / (vmax - vmin)
+                                rec["hi_frac"] = (hi - vmin) / (vmax - vmin)
+                    channels.append(rec)
+                for L in img.get("layers") or []:
+                    kd = str(L.get("kind") or "")
+                    if kd and kd not in tabs:
+                        tabs.append(kd)
+        return {"axes": axes, "cursor": dict(self._cursor), "channels": channels,
+                "targets": targets, "overlay_tabs": tabs}
 
     def _update_leaders(self) -> None:
         if self._rebuilding:
             return
+        for (panel_id, target_id), con in self._links.items():
+            panel, target = self._items.get(panel_id), self._items.get(target_id)
+            if not isinstance(panel, PanelItem) or target is None:
+                con.set_points(QPointF(), QPointF())
+                continue
+            a = panel.mapToScene(panel.port_pos())
+            tr = target.sceneBoundingRect().adjusted(6, 6, -6, -6)
+            b = QPointF(tr.left(), tr.center().y()) if tr.left() >= a.x() else \
+                QPointF(tr.right(), tr.center().y()) if tr.right() <= a.x() else tr.center()
+            con.set_points(a, b)
         for (parent_id, child_id), lead in self._leaders.items():
             parent, child = self._items.get(parent_id), self._items.get(child_id)
             if not isinstance(parent, ImageItem) or child is None:
@@ -2303,17 +2638,20 @@ class FigureEditorPanel(QWidget):
         timepoints (the frames grammar); ``budget_mb`` is shared over the image items."""
         import datetime as _dt
         import tempfile
+        from nodegraph.catalog._shared.overlay_math import COLORMAPS, colormap_lut
         from nodegraph.htmlview import BudgetExceeded, build_view, figure_html, write_html
         doc = self._doc
         page = dict(doc.get("page") or {})
         self.render_all_now()
         tmp = tempfile.mkdtemp(prefix="nd2fig_")
+        self.scene.live_charts = True        # the page draws the charts itself (2026-11-07)
         try:
             svg_path = self.scene.export(os.path.join(tmp, "page.svg"), "svg",
                                          int(page.get("dpi", 300)))
             with open(svg_path, encoding="utf-8") as fh:
                 svg = fh.read()
         finally:
+            self.scene.live_charts = False
             shutil.rmtree(tmp, ignore_errors=True)
         k = svg.find("<svg")
         svg = svg[k:] if k >= 0 else svg
@@ -2383,10 +2721,31 @@ class FigureEditorPanel(QWidget):
                 geometry.pop("stats", None)
                 geometry = json.loads(json.dumps(geometry, default=str))
             series = item.series if isinstance(item.series, (list, tuple)) else []
+            rows_of = []
+            for s in series:
+                if isinstance(s, Mapping):
+                    rows = s.get("rows")
+                    rows_of.append({"label": str(s.get("label", "")),
+                                    "rows": [str(r) for r in rows] if isinstance(rows, (list, tuple))
+                                    and len(rows) <= 20000 else None})
+                else:
+                    rows_of.append({"label": ""})
             charts[spec["id"]] = {
                 "rect_mm": [float(v) for v in spec["rect_mm"]], "geometry": geometry,
-                "series": [{"label": str(s.get("label", ""))} if isinstance(s, Mapping)
-                           else {"label": ""} for s in series]}
+                "series": rows_of, "csv": self.chart_csv(spec["id"]),
+                "letter": str(spec.get("letter") or "")}
+        # the panels placed on the page (2026-11-07): each drives the live items it names
+        panels: Dict[str, Any] = {}
+        for spec in doc.get("items", []):
+            if spec.get("kind") != "panel":
+                continue
+            pn = dict(spec.get("panel") or {})
+            panels[spec["id"]] = {
+                "rect_mm": [float(v) for v in spec["rect_mm"]],
+                "kind": str(pn.get("kind") or "playback"), "title": str(pn.get("title") or ""),
+                "axes": [str(a) for a in (pn.get("axes") or ["m", "t", "z"])],
+                "fps": float(pn.get("fps") or 10.0),
+                "items": [t for t in S.panel_targets(doc, spec["id"]) if t in views]}
         # linked items scrub together: twins, zoom popouts with their parent, cursor followers
         parent: Dict[str, str] = {}
 
@@ -2421,8 +2780,10 @@ class FigureEditorPanel(QWidget):
         fig = {"title": name, "written": _dt.datetime.now().isoformat(timespec="seconds"),
                "page": {"width_mm": float(page.get("width_mm", 180.0)),
                         "height_mm": float(page.get("height_mm", 120.0)),
-                        "font_pt": float(page.get("font_pt", 8.0))},
-               "svg": svg, "views": views, "charts": charts, "links": links}
+                        "font_pt": float(page.get("font_pt", 8.0)),
+                        "font": str(page.get("font", "sans")), "dark": bool(page.get("dark"))},
+               "svg": svg, "views": views, "charts": charts, "panels": panels, "links": links,
+               "cmaps": {nm: colormap_lut(nm).tolist() for nm in COLORMAPS}}
         out = write_html(path, figure_html(fig, title=name))
         self._host.status(f"interactive figure written: {out}")
         QTimer.singleShot(0, self._restore_display_renders)

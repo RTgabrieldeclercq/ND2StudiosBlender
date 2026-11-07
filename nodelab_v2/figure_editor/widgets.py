@@ -78,13 +78,30 @@ WIDGET_GROUPS: List[Tuple[str, List[Tuple[str, str, str, str, Need]]]] = [
     ("Data", [
         ("chart", "∿", "Chart",
          "A chart of a published table — a histogram of its first measured column to "
-         "start from; Properties picks the kind, columns, error, fit and test.",
+         "start from; double-click an axis, the title or the plot to edit that part in "
+         "place; Properties has every field.",
          "table_source"),
         ("table", "▤", "Table",
          "A summary table of a published table: n, mean and SEM per group.", "table_source"),
         ("data", "⊞", "Data block",
          "A data entry: a published table filtered and summarised in the page's hidden "
          "graph, for charts and tables to read.", "table_source"),
+    ]),
+    ("Controls", [
+        ("playback", "▶", "Playback",
+         "An M / T / Z playback panel of the interactive page: drag its port onto the "
+         "images it should drive (a labels image and a tracking image of the same frames "
+         "scrub together). Placed under the selected image and linked to it when one is "
+         "selected.", "image_optional"),
+        ("channels", "▥", "Channels",
+         "A Channels & LUTs panel: one histogram per channel with its window, gamma and "
+         "colour, driving every image it is linked to.", "image_optional"),
+        ("overlays", "◈", "Overlays",
+         "An Overlays panel: the layers of the linked images and their looks.",
+         "image_optional"),
+        ("view", "⊡", "View",
+         "A View & export panel: fit, 1:1, save PNG, the scale bar and the timestamp of "
+         "the linked images.", "image_optional"),
     ]),
 ]
 
@@ -215,10 +232,13 @@ class FigureWidgetsPanel(QWidget):
             self.hint.setText("Show an Analysis page to place widgets on it.")
         elif sel is not None:
             self.hint.setText(f"Selected image: {sel} — Zoom-in, Twin, Colour bar, Histogram, "
-                              f"Legend, Scale bar and Measure read it.")
+                              f"Legend, Scale bar and Measure read it; a Control panel is "
+                              f"linked to it.")
         else:
             self.hint.setText("Select an image on the page for Zoom-in, Twin, Colour bar, "
-                              "Histogram and Legend; the rest place anywhere.")
+                              "Histogram and Legend; the rest place anywhere. Drag a Control "
+                              "panel's port onto an image to link them; right-click anything "
+                              "for its menu.")
 
     # ── placing ────────────────────────────────────────────────────────────────
     def place(self, key: str) -> Optional[str]:
@@ -260,6 +280,10 @@ class FigureWidgetsPanel(QWidget):
             iid = ed.add_item("letter", text=ed._next_letter())
         elif key in ("shape", "line", "arrow"):
             iid = ed.add_item(key)
+        elif key in S.PANEL_KINDS:
+            sel_img = sel if sel is not None and S.item(ed.document, sel)["kind"] == "image" \
+                else None
+            iid = ed.add_panel(key, [sel_img] if sel_img else None)
         if iid:
             self.placed.emit(iid)
         return iid

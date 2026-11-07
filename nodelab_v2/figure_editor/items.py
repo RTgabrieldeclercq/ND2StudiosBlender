@@ -167,6 +167,9 @@ class FigureItem(QGraphicsItem):
         if self._resize is None:
             self._moved = True
             super().mouseMoveEvent(e)
+            sc = self.scene()
+            if sc is not None and hasattr(sc, "show_guides"):
+                sc.show_guides(self)         # alignment guides against the other items
             return
         h, start, origin = self._resize
         d = e.scenePos() - origin
@@ -204,6 +207,9 @@ class FigureItem(QGraphicsItem):
         e.accept()
 
     def mouseReleaseEvent(self, e) -> None:                               # noqa: N802
+        sc = self.scene()
+        if sc is not None and hasattr(sc, "show_guides"):
+            sc.show_guides(None)
         if self._resize is not None:
             self._resize = None
             self._emit_geometry()
@@ -213,6 +219,19 @@ class FigureItem(QGraphicsItem):
         if self._moved:
             self._moved = False
             self._emit_geometry()
+
+    def mouseDoubleClickEvent(self, e) -> None:                           # noqa: N802
+        sc = self.scene()
+        if sc is not None and hasattr(sc, "item_double_clicked"):
+            sc.item_double_clicked.emit(self.item_id, self.region_at(e.pos()))
+            e.accept()
+            return
+        super().mouseDoubleClickEvent(e)
+
+    def region_at(self, pos: QPointF) -> str:
+        """What part of the item a point is on — ``""`` for an item with one part; a
+        chart names its axes, title, legend and plot (:meth:`ChartItem.region_at`)."""
+        return ""
 
     def itemChange(self, change, value):                                  # noqa: N802
         if change == QGraphicsItem.ItemPositionChange and self.scene() is not None:
@@ -1029,9 +1048,34 @@ class ChartItem(FigureItem):
         return pen
 
     # ── painting ───────────────────────────────────────────────────────────────
+    def region_at(self, pos: QPointF) -> str:
+        """``x_axis`` (the band under the axes: ticks and label), ``y_axis`` (the band left
+        of them), ``title`` (above), ``legend`` (inside its box), ``plot`` (inside the axes)
+        or ``""`` — what a double-click on the chart edits."""
+        g = self.geometry
+        if g is None:
+            return "plot"
+        ax = self._rect(g["axes_mm"])
+        leg = g.get("legend")
+        if leg and self._rect(leg["rect_mm"]).contains(pos):
+            return "legend"
+        if ax.contains(pos):
+            return "plot"
+        if pos.y() > ax.bottom() and ax.left() - mm(2) <= pos.x() <= ax.right() + mm(2):
+            return "x_axis"
+        if pos.x() < ax.left() and ax.top() - mm(2) <= pos.y() <= ax.bottom() + mm(2):
+            return "y_axis"
+        if pos.y() < ax.top():
+            return "title"
+        return "plot"
+
     def paint_content(self, p: QPainter) -> None:
         g = self.geometry
         r = self.rect()
+        sc = self.scene()
+        if getattr(sc, "exporting", False) and getattr(sc, "live_charts", False):
+            self.paint_letter(p)             # the HTML page draws the chart itself
+            return
         if g is None:
             p.fillRect(r, QColor("#20242a") if self.style.get("dark") else QColor("#f3f4f6"))
             pen = QPen(QColor(T.MUTED), 0)
@@ -1086,7 +1130,7 @@ class ChartItem(FigureItem):
             rad = float(mk.get("size_pt", 3.0)) * PT / 2.0
             fills = mk.get("fills")
             shape = str(mk.get("shape", "circle"))
-            pen = self._pen(stroke, 0.5) if stroke else Qt.NoPen
+            pen = self._pen(stroke, mk.get("stroke_pt", 0.5)) if stroke else Qt.NoPen
             for k, q in enumerate(mk.get("pts_mm", [])):
                 fill = fills[k] if fills and k < len(fills) else mk.get("fill")
                 p.setBrush(self._qcolor(fill) if fill else Qt.NoBrush)
@@ -1471,12 +1515,432 @@ class LegendItem(FigureItem):
         self.paint_letter(p)
 
 
+# ── the interactive panels (2026-11-07) ──────────────────────────────────────────────
+#: the panel kinds and their titles, as the HTML page names them
+PANEL_TITLES = {"playback": "Playback", "channels": "Channels & LUTs", "overlays": "Overlays",
+                "view": "View & export"}
+#: the HTML viewer's dark theme, so the page shows what the export will look like
+_P_BG, _P_BORDER, _P_HEAD, _P_STRIP, _P_BOX, _P_INK, _P_MUTED = (
+    QColor("#232a33"), QColor("#4c5867"), QColor("#93a0b1"), QColor("#2b323c"),
+    QColor("#39424f"), QColor("#c9d2de"), QColor("#6f7c8d"))
+_P_ACCENT = QColor("#6fe3ff")
+
+
+class PanelItem(FigureItem):
+    """A control panel of the interactive page (2026-11-07): Playback, Channels & LUTs,
+    Overlays or View, placed on the page and tied to the image items it drives by a
+    ``drive`` link. The editor paints a likeness of the HTML panel in the viewer's dark
+    theme — the strips of the axes the linked images share with the page cursor on them,
+    the channel histograms with their windows — so the page looks like the export; the
+    export itself paints NOTHING here (a PNG has no controls, the HTML page builds the live
+    panel in this rect). The **port** on the right edge starts a link drag: drop it on an
+    image to drive it. :meth:`set_state` is fed by the panel from the linked images."""
+
+    PORT_R = 7.0
+
+    def __init__(self, spec, style) -> None:
+        self.axes: Dict[str, int] = {}
+        self.cursor: Dict[str, int] = {"m": 0, "t": 0, "z": 0}
+        self.channels: List[Dict[str, Any]] = []
+        self.targets: List[str] = []
+        self.overlay_tabs: List[str] = []
+        super().__init__(spec, style)
+
+    def set_state(self, *, axes: Mapping[str, int], cursor: Mapping[str, int],
+                  channels: Sequence[Mapping[str, Any]], targets: Sequence[str],
+                  overlay_tabs: Sequence[str] = ()) -> None:
+        self.axes = {k: int(v) for k, v in axes.items()}
+        self.cursor = {k: int(v) for k, v in cursor.items()}
+        self.channels = [dict(c) for c in channels]
+        self.targets = [str(t) for t in targets]
+        self.overlay_tabs = [str(t) for t in overlay_tabs]
+        self.update()
+
+    def kind(self) -> str:
+        return str((self.spec.get("panel") or {}).get("kind") or "playback")
+
+    def title(self) -> str:
+        pn = self.spec.get("panel") or {}
+        return str(pn.get("title") or PANEL_TITLES.get(self.kind(), self.kind()))
+
+    def port_pos(self) -> QPointF:
+        """The link port, in item coordinates: the middle of the right edge."""
+        return QPointF(self._w, self._h / 2)
+
+    def port_hit(self, pos: QPointF) -> bool:
+        c = self.port_pos()
+        return (pos.x() - c.x()) ** 2 + (pos.y() - c.y()) ** 2 <= (self.PORT_R * 1.6) ** 2
+
+    def boundingRect(self) -> QRectF:                                     # noqa: N802
+        return self.rect().adjusted(-HANDLE, -HANDLE, HANDLE + self.PORT_R * 2, HANDLE)
+
+    def shape(self) -> QPainterPath:
+        path = super().shape()
+        c = self.port_pos()
+        path.addEllipse(c, self.PORT_R * 1.6, self.PORT_R * 1.6)
+        return path
+
+    def hoverMoveEvent(self, e) -> None:                                  # noqa: N802
+        if self.port_hit(e.pos()):
+            self.setCursor(Qt.CrossCursor)
+            self.setToolTip("drag to an image to link it to this panel")
+            return
+        self.setToolTip("")
+        super().hoverMoveEvent(e)
+
+    def mousePressEvent(self, e) -> None:                                 # noqa: N802
+        if e.button() == Qt.LeftButton and self.port_hit(e.pos()):
+            sc = self.scene()
+            if sc is not None and hasattr(sc, "begin_link_drag"):
+                self._linking = True
+                sc.begin_link_drag(self, e.scenePos())
+                e.accept()
+                return
+        super().mousePressEvent(e)
+
+    def mouseMoveEvent(self, e) -> None:                                  # noqa: N802
+        if getattr(self, "_linking", False):
+            self.scene().update_link_drag(e.scenePos())
+            e.accept()
+            return
+        super().mouseMoveEvent(e)
+
+    def mouseReleaseEvent(self, e) -> None:                               # noqa: N802
+        if getattr(self, "_linking", False):
+            self._linking = False
+            self.scene().end_link_drag(e.scenePos())
+            e.accept()
+            return
+        super().mouseReleaseEvent(e)
+
+    # ── painting ───────────────────────────────────────────────────────────────
+    def paint_content(self, p: QPainter) -> None:
+        if self._scene_exporting():
+            return                           # a control is not a picture
+        r = self.rect()
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setPen(QPen(_P_BORDER, 0.6 * PT))
+        p.setBrush(QBrush(_P_BG))
+        p.drawRoundedRect(r, mm(1.2), mm(1.2))
+        pad = mm(1.6)
+        f = QFont("Segoe UI")
+        f.setPixelSize(max(4, int(round(2.4 * MM))))
+        f.setBold(True)
+        p.setFont(f)
+        fm = QFontMetricsF(f)
+        head_h = fm.height() + mm(0.8)
+        p.setPen(QPen(_P_HEAD, 0))
+        p.drawText(QPointF(r.x() + pad, r.y() + pad * 0.6 + fm.ascent()), self.title().upper())
+        sub = ", ".join(self.targets) if self.targets else "not linked — drag the port to an image"
+        f2 = QFont("Segoe UI")
+        f2.setPixelSize(max(4, int(round(2.1 * MM))))
+        p.setFont(f2)
+        fm2 = QFontMetricsF(f2)
+        tw = fm.horizontalAdvance(self.title().upper()) + mm(2.5)
+        p.setPen(QPen(_P_MUTED, 0))
+        p.drawText(QPointF(r.x() + pad + tw, r.y() + pad * 0.6 + fm.ascent()),
+                   fm2.elidedText(sub, Qt.ElideRight, max(0.0, r.width() - tw - 2 * pad - mm(5))))
+        p.setPen(QPen(_P_BOX, 0.4 * PT))
+        p.drawLine(QPointF(r.x() + pad, r.y() + head_h + pad * 0.4),
+                   QPointF(r.right() - pad, r.y() + head_h + pad * 0.4))
+        body = QRectF(r.x() + pad, r.y() + head_h + pad, r.width() - 2 * pad,
+                      max(0.0, r.height() - head_h - 2 * pad))
+        p.save()
+        p.setClipRect(body)
+        kind = self.kind()
+        if kind == "playback":
+            self._paint_playback(p, body)
+        elif kind == "channels":
+            self._paint_channels(p, body)
+        elif kind == "overlays":
+            self._paint_overlays(p, body)
+        else:
+            self._paint_view(p, body)
+        p.restore()
+        if not self._scene_exporting():
+            c = self.port_pos()
+            p.setPen(QPen(_P_ACCENT, 0.5 * PT))
+            p.setBrush(QBrush(QColor("#1e242c")))
+            p.drawEllipse(c, self.PORT_R, self.PORT_R)
+            p.setBrush(QBrush(_P_ACCENT))
+            p.setPen(Qt.NoPen)
+            p.drawEllipse(c, self.PORT_R * 0.42, self.PORT_R * 0.42)
+
+    def _row_font(self) -> QFont:
+        f = QFont("Segoe UI")
+        f.setPixelSize(max(4, int(round(2.2 * MM))))
+        f.setBold(True)
+        return f
+
+    def _paint_playback(self, p: QPainter, body: QRectF) -> None:
+        axes = [a for a in (self.spec.get("panel") or {}).get("axes", ["m", "t", "z"])
+                if self.axes.get(a, 1) > 1]
+        f = self._row_font()
+        p.setFont(f)
+        fm = QFontMetricsF(f)
+        row_h = mm(4.2)
+        y = body.y()
+        if not axes:
+            p.setPen(QPen(_P_MUTED, 0))
+            note = ("one frame on every axis — nothing to play" if self.targets
+                    else "no image is linked to this panel")
+            p.drawText(body, Qt.AlignLeft | Qt.AlignTop | Qt.TextWordWrap, note)
+            return
+        for ax in axes:
+            if y + row_h > body.bottom() + mm(0.5):
+                break
+            n = max(1, self.axes.get(ax, 1))
+            cur = min(max(0, self.cursor.get(ax, 0)), n - 1)
+            p.setPen(QPen(_P_HEAD, 0))
+            p.drawText(QPointF(body.x(), y + row_h / 2 + fm.ascent() / 2 - fm.descent() / 2),
+                       ax.upper())
+            bx = body.x() + mm(3.2)
+            bw = mm(4.6)
+            p.setPen(QPen(_P_BORDER, 0.3 * PT))
+            p.setBrush(QBrush(QColor("#2a323d")))
+            p.drawRoundedRect(QRectF(bx, y + mm(0.4), bw, row_h - mm(0.8)), mm(0.6), mm(0.6))
+            p.setPen(QPen(_P_INK, 0))
+            p.drawText(QRectF(bx, y, bw, row_h), Qt.AlignCenter, "▶")
+            sx = bx + bw + mm(1.2)
+            read_w = mm(8.5)
+            sw = max(mm(4), body.right() - sx - read_w - mm(1))
+            strip = QRectF(sx, y + mm(0.5), sw, row_h - mm(1.0))
+            p.setPen(Qt.NoPen)
+            p.setBrush(QBrush(_P_STRIP))
+            p.drawRoundedRect(strip, mm(0.4), mm(0.4))
+            box_w = min(mm(2.2), (sw - mm(0.4)) / n)
+            if box_w >= mm(0.5):
+                for i in range(n):
+                    p.setBrush(QBrush(_P_ACCENT if i == cur else _P_BOX))
+                    p.drawRect(QRectF(strip.x() + mm(0.2) + i * box_w, strip.y() + mm(0.4),
+                                      max(mm(0.2), box_w - mm(0.2)), strip.height() - mm(0.8)))
+            else:
+                p.setBrush(QBrush(_P_BOX))
+                p.drawRect(strip.adjusted(mm(0.2), mm(0.4), -mm(0.2), -mm(0.4)))
+                p.setBrush(QBrush(_P_ACCENT))
+                p.drawRect(QRectF(strip.x() + mm(0.2) + cur / n * (sw - mm(0.4)), strip.y() + mm(0.3),
+                                  max(mm(0.4), (sw - mm(0.4)) / n), strip.height() - mm(0.6)))
+            f3 = QFont("Consolas")
+            f3.setPixelSize(max(4, int(round(1.9 * MM))))
+            p.setFont(f3)
+            p.setPen(QPen(_P_HEAD, 0))
+            p.drawText(QRectF(sx + sw + mm(1), y, read_w, row_h), Qt.AlignVCenter | Qt.AlignLeft,
+                       f"{ax} {cur + 1}/{n}")
+            p.setFont(f)
+            y += row_h
+
+    def _paint_channels(self, p: QPainter, body: QRectF) -> None:
+        chans = self.channels
+        if not chans:
+            p.setPen(QPen(_P_MUTED, 0))
+            p.drawText(body, Qt.AlignLeft | Qt.AlignTop | Qt.TextWordWrap,
+                       "no image is linked to this panel" if not self.targets
+                       else "the image's channels appear once it is computed")
+            return
+        n = len(chans)
+        gap = mm(1.2)
+        cw = max(mm(6), (body.width() - gap * (n - 1)) / n)
+        f = self._row_font()
+        fm = QFontMetricsF(f)
+        chip_h = fm.height() + mm(0.8)
+        for k, ch in enumerate(chans):
+            x = body.x() + k * (cw + gap)
+            col = QColor(*[int(v) for v in ch.get("rgb", (255, 255, 255))])
+            chip = QRectF(x, body.y(), cw, chip_h)
+            fill = QColor(col)
+            fill.setAlpha(56)
+            p.setPen(QPen(col, 0.3 * PT))
+            p.setBrush(QBrush(fill))
+            p.drawRoundedRect(chip, mm(0.6), mm(0.6))
+            p.setFont(f)
+            p.setPen(QPen(col, 0))
+            p.drawText(chip.adjusted(mm(0.8), 0, -mm(0.4), 0), Qt.AlignVCenter | Qt.AlignLeft,
+                       fm.elidedText(str(ch.get("name", f"ch{k + 1}")), Qt.ElideRight,
+                                     max(0.0, cw - mm(1.2))))
+            hist = QRectF(x, chip.bottom() + mm(0.8), cw,
+                          max(mm(2), body.bottom() - chip.bottom() - mm(0.8) - mm(3.2)))
+            p.setPen(Qt.NoPen)
+            p.setBrush(QBrush(QColor("#1e242c")))
+            p.drawRoundedRect(hist, mm(0.4), mm(0.4))
+            counts = ch.get("counts")
+            lo_f, hi_f = float(ch.get("lo_frac", 0.1)), float(ch.get("hi_frac", 0.9))
+            if counts is not None and len(counts):
+                arr = np.asarray(counts, dtype=float)
+                bar_w = hist.width() / len(arr)
+                tint = QColor(col)
+                tint.setAlpha(130)
+                p.setBrush(QBrush(tint))
+                for i, v in enumerate(arr):
+                    bh = float(v) * (hist.height() - mm(0.4))
+                    p.drawRect(QRectF(hist.x() + i * bar_w, hist.bottom() - bh,
+                                      bar_w + 0.3, bh))
+            band = QColor(255, 255, 255, 22)
+            p.setBrush(QBrush(band))
+            xlo, xhi = hist.x() + lo_f * hist.width(), hist.x() + hi_f * hist.width()
+            p.drawRect(QRectF(xlo, hist.y(), max(1.0, xhi - xlo), hist.height()))
+            gamma = float(ch.get("gamma", 1.0) or 1.0)
+            path = QPainterPath()
+            for s in range(0, 41):
+                tt = s / 40.0
+                out = tt ** gamma
+                px_ = xlo + tt * (xhi - xlo)
+                py_ = hist.bottom() - out * (hist.height() - mm(0.3))
+                if s:
+                    path.lineTo(px_, py_)
+                else:
+                    path.moveTo(px_, py_)
+            p.setPen(QPen(col, 0.35 * PT))
+            p.setBrush(Qt.NoBrush)
+            p.drawPath(path)
+            p.setPen(QPen(_P_INK, 0.3 * PT))
+            p.drawLine(QPointF(xlo, hist.y()), QPointF(xlo, hist.bottom()))
+            p.drawLine(QPointF(xhi, hist.y()), QPointF(xhi, hist.bottom()))
+            f3 = QFont("Consolas")
+            f3.setPixelSize(max(4, int(round(1.8 * MM))))
+            p.setFont(f3)
+            p.setPen(QPen(_P_HEAD, 0))
+            lo_t, hi_t = ch.get("lo"), ch.get("hi")
+            txt = (f"{lo_t:g} – {hi_t:g}" if isinstance(lo_t, (int, float))
+                   and isinstance(hi_t, (int, float)) else "auto")
+            p.drawText(QRectF(x, hist.bottom() + mm(0.3), cw, mm(2.8)),
+                       Qt.AlignLeft | Qt.AlignVCenter, txt)
+
+    def _paint_overlays(self, p: QPainter, body: QRectF) -> None:
+        tabs = self.overlay_tabs
+        f = self._row_font()
+        p.setFont(f)
+        fm = QFontMetricsF(f)
+        if not tabs:
+            p.setPen(QPen(_P_MUTED, 0))
+            p.drawText(body, Qt.AlignLeft | Qt.AlignTop | Qt.TextWordWrap,
+                       "no image is linked to this panel" if not self.targets
+                       else "the linked image draws no overlay")
+            return
+        x = body.x()
+        y = body.y()
+        hh = fm.height() + mm(0.8)
+        for k, t in enumerate(tabs):
+            w = fm.horizontalAdvance(t.capitalize()) + mm(2.4)
+            if x + w > body.right() and x > body.x():
+                x = body.x()
+                y += hh + mm(0.8)
+            p.setPen(QPen(_P_BORDER, 0.3 * PT))
+            p.setBrush(QBrush(_P_ACCENT if k == 0 else QColor("#2a323d")))
+            p.drawRoundedRect(QRectF(x, y, w, hh), mm(0.6), mm(0.6))
+            p.setPen(QPen(QColor("#06222b") if k == 0 else _P_INK, 0))
+            p.drawText(QRectF(x, y, w, hh), Qt.AlignCenter, t.capitalize())
+            x += w + mm(0.8)
+        y += hh + mm(1.2)
+        f2 = QFont("Segoe UI")
+        f2.setPixelSize(max(4, int(round(2.0 * MM))))
+        p.setFont(f2)
+        fm2 = QFontMetricsF(f2)
+        for label in (f"☑ draw {tabs[0]}", "opacity ━━━━●━━"):
+            if y + fm2.height() > body.bottom():
+                break
+            p.setPen(QPen(_P_HEAD, 0))
+            p.drawText(QPointF(body.x(), y + fm2.ascent()), label)
+            y += fm2.height() + mm(0.6)
+
+    def _paint_view(self, p: QPainter, body: QRectF) -> None:
+        f = self._row_font()
+        p.setFont(f)
+        fm = QFontMetricsF(f)
+        x = body.x()
+        y = body.y()
+        hh = fm.height() + mm(1.0)
+        for label in ("Fit", "1:1", "Save PNG", "☑ scale bar", "elapsed time ▾"):
+            w = fm.horizontalAdvance(label) + mm(2.6)
+            if x + w > body.right() and x > body.x():
+                x = body.x()
+                y += hh + mm(0.8)
+            if y + hh > body.bottom() + mm(0.5):
+                break
+            p.setPen(QPen(_P_BORDER, 0.3 * PT))
+            p.setBrush(QBrush(QColor("#2a323d")))
+            p.drawRoundedRect(QRectF(x, y, w, hh), mm(0.6), mm(0.6))
+            p.setPen(QPen(_P_INK, 0))
+            p.drawText(QRectF(x, y, w, hh), Qt.AlignCenter, label)
+            x += w + mm(0.8)
+
+
+class LinkItem(QGraphicsItem):
+    """The connector of a ``drive`` link in the editor (2026-11-07): a curve from a
+    panel's port to the image it drives, in the panel's accent colour. Editor furniture —
+    never exported — and not selectable; right-click → *Unlink* is the panel's menu."""
+
+    def __init__(self, panel_id: str, target_id: str) -> None:
+        super().__init__()
+        self.panel_id = str(panel_id)
+        self.target_id = str(target_id)
+        self.setZValue(-0.5)
+        self.setFlag(QGraphicsItem.ItemIsSelectable, False)
+        self.setAcceptHoverEvents(True)
+        self.a = QPointF()
+        self.b = QPointF()
+        self._hover = False
+
+    def set_points(self, a: QPointF, b: QPointF) -> None:
+        self.prepareGeometryChange()
+        self.a, self.b = QPointF(a), QPointF(b)
+        self.update()
+
+    def _path(self) -> QPainterPath:
+        path = QPainterPath(self.a)
+        dx = max(mm(6), abs(self.b.x() - self.a.x()) * 0.5)
+        path.cubicTo(QPointF(self.a.x() + dx, self.a.y()), QPointF(self.b.x() - dx, self.b.y()),
+                     self.b)
+        return path
+
+    def boundingRect(self) -> QRectF:                                     # noqa: N802
+        return self._path().boundingRect().adjusted(-mm(2), -mm(2), mm(2), mm(2))
+
+    def shape(self) -> QPainterPath:
+        from PySide6.QtGui import QPainterPathStroker
+        st = QPainterPathStroker()
+        st.setWidth(mm(1.5))
+        return st.createStroke(self._path())
+
+    def hoverEnterEvent(self, e) -> None:                                 # noqa: N802
+        self._hover = True
+        self.setToolTip(f"{self.panel_id} drives {self.target_id} — right-click to unlink")
+        self.update()
+
+    def hoverLeaveEvent(self, e) -> None:                                 # noqa: N802
+        self._hover = False
+        self.update()
+
+    def contextMenuEvent(self, e) -> None:                                # noqa: N802
+        sc = self.scene()
+        if sc is not None and hasattr(sc, "link_context"):
+            sc.link_context.emit(self.panel_id, self.target_id, e.screenPos())
+            e.accept()
+            return
+        super().contextMenuEvent(e)
+
+    def paint(self, p: QPainter, option, widget=None) -> None:
+        sc = self.scene()
+        if getattr(sc, "exporting", False) or self.a.isNull() and self.b.isNull():
+            return
+        p.setRenderHint(QPainter.Antialiasing, True)
+        col = QColor(_P_ACCENT)
+        col.setAlpha(230 if self._hover else 150)
+        pen = QPen(col, (0.9 if self._hover else 0.6) * PT)
+        pen.setCapStyle(Qt.RoundCap)
+        p.setPen(pen)
+        p.setBrush(Qt.NoBrush)
+        p.drawPath(self._path())
+        p.setPen(Qt.NoPen)
+        p.setBrush(QBrush(col))
+        p.drawEllipse(self.b, mm(0.7), mm(0.7))
+
+
 ITEM_CLASSES = {
     "chart": ChartItem, "table": TableItem, "legend": LegendItem,
     "image": ImageItem, "montage": MontageItem, "colorbar": ColorbarItem,
     "histogram": HistogramItem, "scale_bar": ScaleBarItem, "text": TextItem,
     "letter": LetterItem, "shape": ShapeItem, "line": LineItem, "arrow": ArrowItem,
-    "measure_line": MeasureLineItem,
+    "measure_line": MeasureLineItem, "panel": PanelItem,
 }
 
 
@@ -1487,4 +1951,5 @@ def make_item(spec: Mapping[str, Any], style: Mapping[str, Any]) -> FigureItem:
 
 __all__ = ["FigureItem", "ImageItem", "MontageItem", "ColorbarItem", "HistogramItem",
            "ScaleBarItem", "TextItem", "LetterItem", "ShapeItem", "LineItem", "ArrowItem",
-           "MeasureLineItem", "LeaderItem", "ITEM_CLASSES", "make_item", "page_font", "ink"]
+           "MeasureLineItem", "LeaderItem", "PanelItem", "LinkItem", "PANEL_TITLES",
+           "ITEM_CLASSES", "make_item", "page_font", "ink"]

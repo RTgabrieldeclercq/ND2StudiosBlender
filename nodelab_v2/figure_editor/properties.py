@@ -85,6 +85,10 @@ PAGE_FIELDS: List[Field] = [
     ("dark", "bool", "Dark page", {}),
     ("grid_mm", "float", "Snap grid (mm)", {"lo": 0, "hi": 50, "step": 0.5, "dec": 1}),
     ("letters", "choice", "Letters", {"choices": [(s, s) for s in FL.LETTER_STYLES]}),
+    ("spines", "choice", "Chart axes", {"choices": [("open", "open (left + bottom)"),
+                                                     ("box", "boxed")]}),
+    ("grid", "choice", "Chart grid", {"choices": [("y", "horizontal"), ("xy", "both"),
+                                                   ("x", "vertical"), ("", "none")]}),
 ]
 
 COMMON_FIELDS: List[Field] = [
@@ -176,6 +180,13 @@ KIND_FIELDS: Dict[str, List[Field]] = {
               ("pt", "float", "Size (pt, 0 = page)", {"lo": 0, "hi": 72, "step": 0.5, "dec": 1})],
     "legend": [("of.item", "item", "Of image", {"kinds": ("image", "montage")}),
                ("title", "text", "Title", {})],
+    "panel": [("panel.kind", "choice", "Panel", {"choices": [
+                  ("playback", "Playback — M / T / Z strips"),
+                  ("channels", "Channels & LUTs"), ("overlays", "Overlays"),
+                  ("view", "View & export")]}),
+              ("panel.title", "text", "Title (blank = the kind)", {}),
+              ("panel.axes", "list", "Axes (playback)", {"hint": "m, t, z"}),
+              ("panel.fps", "float", "Frames / s", {"lo": 0.1, "hi": 120, "step": 1, "dec": 1})],
 }
 
 CHART_KIND_LABELS = [("xy", "XY — scatter / line"), ("timeseries", "time series"),
@@ -539,6 +550,8 @@ class PropertiesPanel(QScrollArea):
                 w = self._control(fkind, get_path(it, path), opt,
                                   lambda v, p=path: self._panel.edit_item(iid, p, v), ctx=it)
                 form.addRow(label, w)
+            if kind == "panel":
+                self._build_drives(doc, it)
         row = QHBoxLayout()
         if kind in ("image", "montage"):
             b = QPushButton("Twin")
@@ -786,6 +799,32 @@ class PropertiesPanel(QScrollArea):
             form.addRow("Summary table", nm)
         self._lay.addWidget(box)
 
+    def _build_drives(self, doc: Mapping[str, Any], it: Mapping[str, Any]) -> None:
+        """A panel's *Drives* box (2026-11-07): one checkbox per image on the page."""
+        iid = str(it["id"])
+        box = QGroupBox("Drives")
+        lay = QVBoxLayout(box)
+        lay.setContentsMargins(6, 6, 6, 6)
+        lay.setSpacing(3)
+        targets = S.panel_targets(doc, iid)
+        images = [i for i in doc.get("items", []) if i.get("kind") == "image"]
+        if not images:
+            lab = QLabel("no image on the page yet — a panel drives image items")
+            lab.setWordWrap(True)
+            lab.setProperty("role", "muted")
+            lay.addWidget(lab)
+        for im in images:
+            cb = QCheckBox(f"{im.get('letter') or ''} {im['id']}".strip())
+            cb.setChecked(im["id"] in targets)
+            cb.toggled.connect(lambda on, tid=im["id"]: self._panel.link_panel(iid, tid) if on
+                               else self._panel.unlink_panel(iid, tid))
+            lay.addWidget(cb)
+        hint = QLabel("or drag the port on the panel's right edge onto an image")
+        hint.setWordWrap(True)
+        hint.setProperty("role", "muted")
+        lay.addWidget(hint)
+        self._lay.addWidget(box)
+
     def _build_links(self, doc: Mapping[str, Any], it: Mapping[str, Any]) -> None:
         iid = str(it["id"])
         rows = []
@@ -799,6 +838,8 @@ class PropertiesPanel(QScrollArea):
                 rows.append(("display range", ", ".join(ln.get("items") or []), ln))
             elif k == "cursor":
                 rows.append(("cursor", ", ".join(ln.get("items") or []), ln))
+            elif k == "drive":
+                rows.append(("driven by", f"{ln['panel']} → {', '.join(ln.get('items') or [])}", ln))
         if not rows:
             return
         box = QGroupBox("Links")

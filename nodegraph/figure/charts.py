@@ -315,7 +315,14 @@ def chart_geometry(chart: Mapping[str, Any], series: Any, *, rect_mm: Sequence[f
     ms = float(style.get("marker_size", 3.0))
     dark = bool(style.get("dark", False))
     fg = "#e6e6e6" if dark else "#111111"
-    grid_on = bool(style.get("grid", False))
+    # the look (2026-11-07): open spines (left and bottom only) and a faint horizontal
+    # grid by default — a journal chart, not a boxed one; "box" / "xy" / "" restore the rest
+    grid_cfg = style.get("grid", "y")
+    grid_cfg = "xy" if grid_cfg is True else ("" if grid_cfg is False else str(grid_cfg or ""))
+    grid_x, grid_y = "x" in grid_cfg, "y" in grid_cfg
+    spines = str(style.get("spines", "open") or "open")
+    page_bg = "#1c1f24" if dark else "#ffffff"
+    grid_col = "#ffffff22" if dark else "#00000016"
     from nodegraph.figure.layout import effective_palette
     colors = effective_palette(PALETTES.get(str(style.get("palette", "colorblind")),
                                             PALETTES["colorblind"]), dark=dark)
@@ -576,8 +583,13 @@ def chart_geometry(chart: Mapping[str, Any], series: Any, *, rect_mm: Sequence[f
 
     # ── 4. axes furniture ────────────────────────────────────────────────────────
     if kind != "rose":
+        boxed = spines == "box" or kind in ("heatmap", "hexbin")
         marks.append({"kind": "rect", "role": "axes", "rect_mm": [ax, ay, aw, ah],
-                      "stroke": fg, "width_pt": 0.75, "fill": None})
+                      "stroke": fg if boxed else None, "width_pt": 0.75, "fill": None})
+        if not boxed:
+            marks.append({"kind": "segments", "role": "spines",
+                          "segs_mm": [[[ax, ay], [ax, ay + ah]], [[ax, ay + ah], [ax + aw, ay + ah]]],
+                          "stroke": fg, "width_pt": 0.75})
         tick_segs: List[List[List[float]]] = []
         grid_segs: List[List[List[float]]] = []
         for v, lab in zip(xt_pos, xt_lab):
@@ -585,7 +597,7 @@ def chart_geometry(chart: Mapping[str, Any], series: Any, *, rect_mm: Sequence[f
             tick_segs.append([[mx, ay + ah], [mx, ay + ah + tick_len]])
             texts.append(_text("x_tick", lab, mx, ay + ah + tick_len + pad * 0.5, pt=pt,
                                anchor="middle_top", color=fg))
-            if grid_on and x_kind != "category":
+            if grid_x and x_kind != "category":
                 grid_segs.append([[mx, ay], [mx, ay + ah]])
         for v in xt_min:
             mx = X(v)
@@ -595,14 +607,14 @@ def chart_geometry(chart: Mapping[str, Any], series: Any, *, rect_mm: Sequence[f
             tick_segs.append([[ax - tick_len, my], [ax, my]])
             texts.append(_text("y_tick", lab, ax - tick_len - pad * 0.5, my, pt=pt,
                                anchor="end_middle", color=fg))
-            if grid_on and y_kind != "category":
+            if grid_y and y_kind != "category" and kind not in ("heatmap", "hexbin"):
                 grid_segs.append([[ax, my], [ax + aw, my]])
         for v in yt_min:
             my = Y(v)
             tick_segs.append([[ax - tick_len * 0.5, my], [ax, my]])
         if grid_segs:
-            marks.append({"kind": "segments", "role": "grid", "segs_mm": grid_segs,
-                          "stroke": "#80808060", "width_pt": 0.4})
+            marks.insert(0, {"kind": "segments", "role": "grid", "segs_mm": grid_segs,
+                             "stroke": grid_col, "width_pt": 0.4})
         marks.append({"kind": "segments", "role": "ticks", "segs_mm": tick_segs,
                       "stroke": fg, "width_pt": 0.6})
         if x_label:
@@ -680,7 +692,8 @@ def chart_geometry(chart: Mapping[str, Any], series: Any, *, rect_mm: Sequence[f
                 pts = _pts(xv, yv)
                 mk: Dict[str, Any] = {"kind": "markers", "role": "series", "series": i,
                                       "pts_mm": pts, "shape": MARKERS[i % len(MARKERS)],
-                                      "size_pt": ms, "fill": col, "stroke": None}
+                                      "size_pt": ms, "fill": col, "stroke": page_bg,
+                                      "stroke_pt": 0.35}
                 if s.get("c") is not None:
                     cv = np.asarray(s["c"], dtype=float)
                     lo_c, hi_c = nice_range(cv, pad=0.0)
@@ -743,7 +756,7 @@ def chart_geometry(chart: Mapping[str, Any], series: Any, *, rect_mm: Sequence[f
                     cx = (mx0 + mx1) / 2
                     segs.append([[cx, Y(y_top - e)], [cx, Y(y_top + e)]])
             marks.append({"kind": "rects", "role": "bars", "series": i, "rects_mm": rects,
-                          "fill": col, "stroke": fg, "width_pt": 0.5})
+                          "fill": col, "stroke": None, "width_pt": 0.0})
             if segs:
                 marks.append({"kind": "segments", "role": "errorbars", "series": i,
                               "segs_mm": segs, "stroke": fg, "width_pt": lw * 0.8})

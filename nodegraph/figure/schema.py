@@ -35,7 +35,12 @@ GOALS = ("plot", "overlay", "composite", "table", "montage", "report")
 
 ITEM_KINDS = ("image", "montage", "picture", "chart", "colorbar", "histogram", "scale_bar",
               "legend", "table", "text", "arrow", "line", "shape", "measure_line", "letter",
-              "ortho", "kymograph", "profile")
+              "ortho", "kymograph", "profile", "panel")
+
+#: what a ``panel`` item is (2026-11-07): a control of the interactive HTML page, placed on
+#: the page and tied to the images it drives by a ``drive`` link — the M / T / Z playback
+#: strips, the channel LUT histograms, the overlay looks, the view tools
+PANEL_KINDS = ("playback", "channels", "overlays", "view")
 
 #: link kind → the item-reference fields it carries
 LINK_KINDS: Dict[str, Tuple[str, ...]] = {
@@ -46,6 +51,7 @@ LINK_KINDS: Dict[str, Tuple[str, ...]] = {
     "highlight": ("chart", "targets"),
     "profile": ("line", "chart"),
     "kymograph": ("line", "chart"),
+    "drive": ("panel", "items"),
 }
 
 #: what a twin may share with its other half
@@ -96,7 +102,7 @@ def page_defaults(preset: str = "single_column") -> Dict[str, Any]:
             "width_mm": float(p["width_mm"]), "height_mm": float(p["height_mm"]),
             "dpi": 300, "style": "paper", "font": "sans", "font_pt": 8.0,
             "line_width": 1.0, "palette": "colorblind", "dark": False, "grid_mm": 1.0,
-            "letters": "A"}
+            "letters": "A", "spines": "open", "grid": "y"}
 
 
 def channel_defaults() -> Dict[str, Any]:
@@ -167,6 +173,8 @@ ITEM_DEFAULTS: Dict[str, Dict[str, Any]] = {
                   "cmap": lambda: "grey"},
     "profile": {"of": lambda: {"item": None, "line": None}, "width_px": lambda: 1,
                 "chart": chart_defaults},
+    "panel": {"panel": lambda: {"kind": "playback", "title": "", "axes": ["m", "t", "z"],
+                                "fps": 10.0}},
 }
 
 
@@ -412,6 +420,17 @@ def _item(v: Any, path: str, sources: Mapping[str, Any], data_ids: Sequence[str]
         it["text"] = str(it.get("text") or "")
     if kind == "ortho":
         _choice(it["axis"], f"{path}.axis", ("xz", "yz"))
+    if kind == "panel":
+        pn = it["panel"]
+        _choice(pn["kind"], f"{path}.panel.kind", PANEL_KINDS)
+        pn["title"] = str(pn.get("title") or "")
+        axes = pn.get("axes")
+        if not isinstance(axes, (list, tuple)):
+            raise FigureError(f"{path}.panel.axes", "must list m, t and/or z")
+        for i, a in enumerate(axes):
+            _choice(a, f"{path}.panel.axes[{i}]", ("m", "t", "z"))
+        pn["axes"] = [str(a) for a in axes]
+        pn["fps"] = _num(pn.get("fps", 10.0), f"{path}.panel.fps", lo=0.1, hi=120)
     # carry unknown top-level keys through, so a newer build's fields survive a round trip
     for k, val in v.items():
         if k not in it:
@@ -485,6 +504,9 @@ def _link(v: Any, path: str, items: Mapping[str, Dict[str, Any]]) -> Dict[str, A
     elif kind in ("profile", "kymograph"):
         ln["line"] = ref("line", ("line", "measure_line"))
         ln["chart"] = ref("chart", ("chart", "profile", "kymograph"))
+    elif kind == "drive":
+        ln["panel"] = ref("panel", ("panel",))
+        ln["items"] = refs("items", ("image",), least=1)
     for k, val in v.items():
         if k not in ln:
             ln[k] = copy.deepcopy(val)
@@ -528,6 +550,10 @@ def normalize(doc: Mapping[str, Any]) -> Dict[str, Any]:
     page["dark"] = bool(page["dark"])
     page["grid_mm"] = _num(page["grid_mm"], "page.grid_mm", lo=0)
     _choice(page["letters"], "page.letters", LETTER_STYLES)
+    _choice(page.get("spines", "open"), "page.spines", ("open", "box"))
+    g = page.get("grid", "y")
+    page["grid"] = "xy" if g is True else ("" if g is False else str(g or ""))
+    _choice(page["grid"], "page.grid", ("", "x", "y", "xy"))
 
     sources: Dict[str, Dict[str, Any]] = {}
     src_out: List[Dict[str, Any]] = []
@@ -616,6 +642,13 @@ def normalize(doc: Mapping[str, Any]) -> Dict[str, Any]:
         items[rec["id"]] = rec
         items_out.append(rec)
     links_out = [_link(ln, f"links[{i}]", items) for i, ln in enumerate(raw_links)]
+    seen_panels: Dict[str, int] = {}
+    for i, ln in enumerate(links_out):
+        if ln["kind"] == "drive":
+            if ln["panel"] in seen_panels:
+                raise FigureError(f"links[{i}].panel", f"{ln['panel']!r} already has a drive "
+                                                       f"link (links[{seen_panels[ln['panel']]}])")
+            seen_panels[ln["panel"]] = i
 
     # twin chains must be acyclic, and a twin's other half must have a source somewhere
     nxt = {ln["b"]: ln["a"] for ln in links_out if ln["kind"] == "twin"}
@@ -730,6 +763,26 @@ def effective_image(doc: Mapping[str, Any], item_id: str) -> Dict[str, Any]:
     if own.get("source") is None or "region" in share or "frame" in share:
         own["source"] = parent.get("source")
     return own
+
+
+def drive_link(doc: Mapping[str, Any], panel_id: str) -> Optional[Dict[str, Any]]:
+    """The ``drive`` link of panel ``panel_id`` (one at most), or ``None``."""
+    for ln in doc.get("links") or []:
+        if ln.get("kind") == "drive" and ln.get("panel") == panel_id:
+            return ln
+    return None
+
+
+def panel_targets(doc: Mapping[str, Any], panel_id: str) -> List[str]:
+    """The image items panel ``panel_id`` drives, in link order (``[]`` when unlinked)."""
+    ln = drive_link(doc, panel_id)
+    return [str(i) for i in (ln.get("items") or [])] if ln else []
+
+
+def panels_of(doc: Mapping[str, Any], item_id: str) -> List[str]:
+    """The panels that drive image ``item_id``."""
+    return [str(ln["panel"]) for ln in doc.get("links") or []
+            if ln.get("kind") == "drive" and item_id in (ln.get("items") or [])]
 
 
 def item_digest(doc: Mapping[str, Any], item_id: str) -> str:

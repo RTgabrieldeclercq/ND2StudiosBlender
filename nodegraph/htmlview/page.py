@@ -54,18 +54,25 @@ def figure_html(fig: Mapping[str, Any], *, title: Optional[str] = None) -> str:
     """A page holding a figure: ``fig`` carries ``page`` (``width_mm``, ``height_mm``,
     ``bg``), ``svg`` (the page drawn once, the editor's own SVG export), ``views``
     (``{item id: {"rect_mm": [...], "doc": view document}}`` for every live image item),
-    ``charts`` (``{item id: {"rect_mm", "geometry", "series"}}`` for the hover readouts)
-    and ``links`` (the cursor groups: lists of item ids that scrub together)."""
+    ``charts`` (``{item id: {"rect_mm", "geometry", "series", "csv"}}`` — drawn live by
+    the page from the geometry, so a series can be hidden from the legend and a marker
+    hovered), ``panels`` (``{item id: {"rect_mm", "kind", "items", "axes", "fps",
+    "title"}}``: the Playback / Channels / Overlays / View panels placed on the page, each
+    driving the live items it names) and ``links`` (the cursor groups: lists of item ids
+    that scrub together)."""
     name = title or str(fig.get("title") or "ND2Studios figure")
     page = dict(fig.get("page") or {})
+    dark = bool(page.get("dark"))
     body = (f'<div id="nd2v-root" class="nd2v-page nd2v-figure-page"><div class="nd2v-head">'
             f'<span class="nd2v-title">{_html.escape(name)}</span>'
             f'<span class="nd2v-written">{_html.escape(str(fig.get("written", "")))}</span>'
-            f'<span class="nd2v-help">hover a panel for its readout · ⚙ opens a panel\'s '
-            f'controls · drag / wheel zooms a live panel</span></div>'
-            f'<div id="nd2v-figure" class="nd2v-figure" style="aspect-ratio:'
+            f'<span class="nd2v-help">⋯ on a panel lists what it can do · hover a chart for '
+            f'its values, click a legend entry to hide a series · drag / wheel zooms a live '
+            f'image</span></div>'
+            f'<div class="nd2v-sheet"><div id="nd2v-figure" class="nd2v-figure'
+            f'{" dark" if dark else ""}" style="aspect-ratio:'
             f'{float(page.get("width_mm", 180.0)):g} / {float(page.get("height_mm", 120.0)):g}">'
-            f'{fig.get("svg", "")}</div></div>')
+            f'{fig.get("svg", "")}</div></div></div>')
     meta = {k: v for k, v in fig.items() if k != "svg"}
     meta["format"] = FIGURE_FORMAT
     boot = ('ND2V.mountFigure(document.getElementById("nd2v-figure"), '

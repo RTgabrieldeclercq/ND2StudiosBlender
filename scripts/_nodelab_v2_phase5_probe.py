@@ -550,6 +550,99 @@ def _probe_figure_editor(win, app) -> None:
     app.processEvents()                                    # the chart + data forms build
     ed.select([])
 
+    # ── the interactive panels, connectors, context menus, the chart popover (2026-11-07)
+    from PySide6.QtCore import QRectF as _QRectF2
+    from nodelab_v2.figure_editor.items import LinkItem as _LinkItem, PanelItem as _PanelItem
+    pb = ed.add_panel("playback", [iid])
+    app.processEvents()
+    assert isinstance(ed._items[pb], _PanelItem) and _FS.panel_targets(ed.document, pb) == [iid]
+    assert ed.link_panel(pb, zid) and _FS.panel_targets(ed.document, pb) == [iid, zid]
+    app.processEvents()
+    con = ed._links.get((pb, zid))
+    assert isinstance(con, _LinkItem) and not con.a.isNull() and not con.b.isNull(), con
+    st = ed._items[pb]
+    assert st.targets == [iid, zid] and st.axes["t"] == 3 and st.axes["m"] == 2, (st.targets, st.axes)
+    assert not ed.link_panel(pb, cid), "a chart is not an image a panel can drive"
+    assert not ed.link_panel(pb, zid) or _FS.panel_targets(ed.document, pb) == [iid, zid]
+    assert ed.unlink_panel(pb, zid) and _FS.panel_targets(ed.document, pb) == [iid] \
+        and (pb, zid) not in ed._links
+    # a port drag on the scene: begin at the port, end over the popout → linked
+    pi = ed._items[pb]
+    ed.scene.begin_link_drag(pi, pi.mapToScene(pi.port_pos()))
+    assert ed.scene.link_dragging()
+    assert ed.scene.end_link_drag(ed._items[zid].sceneBoundingRect().center()) == zid
+    app.processEvents()
+    assert _FS.panel_targets(ed.document, pb) == [iid, zid] and not ed.scene.link_dragging()
+    # a Channels panel from the widgets palette, linked to the selected image, reads its
+    # channels with a histogram and the window from the render
+    ed.select([iid])
+    app.processEvents()
+    lut = wdg.place("channels")
+    app.processEvents()
+    assert lut and _FS.item(ed.document, lut)["panel"]["kind"] == "channels" \
+        and _FS.panel_targets(ed.document, lut) == [iid]
+    chs = ed._items[lut].channels
+    assert len(chs) == 2 and chs[0].get("counts") and "lo" in chs[0] and chs[0]["name"], chs
+    assert ed._items[lut].region_at(_QPointF(0, 0)) == ""
+    # the page SVG for the interactive export leaves the chart to the page (its letter stays)
+    # and panels paint nothing when exporting
+    ed.scene.exporting = True
+    assert ed._items[pb]._scene_exporting()
+    ed.scene.exporting = False
+    # the context menus: image, chart, panel, the page
+    acts = [a.text() for a in ed.context_menu_for(iid).actions()]
+    assert "Twin" in acts and "Link to a panel" in acts and "Delete" in acts, acts
+    acts = [a.text() for a in ed.context_menu_for(cid).actions()]
+    assert any("X axis" in a for a in acts) and any("Plot" in a for a in acts), acts
+    acts = [a.text() for a in ed.context_menu_for(pb).actions()]
+    assert "Drives" in acts and "Panel kind" in acts, acts
+    acts = [a.text() for a in ed.context_menu_for("").actions()]
+    assert "Add" in acts and any("Preview" in a for a in acts), acts
+    # the chart's regions and its popover: the x axis card lists what the axis stands for
+    ci = ed._items[cid]
+    g = ci.geometry
+    ax = ci._rect(g["axes_mm"])
+    assert ci.region_at(ax.center()) == "plot" \
+        and ci.region_at(_QPointF(ax.center().x(), ax.bottom() + _mm(1.5))) == "x_axis" \
+        and ci.region_at(_QPointF(ax.left() - _mm(1.5), ax.center().y())) == "y_axis" \
+        and ci.region_at(_QPointF(ax.center().x(), ax.top() - _mm(1.5))) == "title"
+    pop = ed.open_chart_popover(cid, "x_axis")
+    app.processEvents()
+    assert pop is not None and pop.isVisible() and "chart.x" in pop.fields() \
+        and "chart.axes.x_label" in pop.fields(), pop.fields()
+    ed.edit_item(cid, "chart.axes.x_label", "frame")
+    app.processEvents()                                    # the card rebuilds on a commit
+    assert pop.isVisible() and _FS.item(ed.document, cid)["chart"]["axes"]["x_label"] == "frame"
+    ed.close_popover()
+    app.processEvents()
+    assert ed._popover is None
+    ed._on_item_double_clicked(cid, "title")
+    app.processEvents()
+    assert ed._popover is not None and ed._popover.region == "title"
+    ed.close_popover()
+    # the interactive export carries the panels and the charts' values
+    import json as _json2
+    tmp_html = _tempfile.mkdtemp(prefix="nd2sb_fightml_")
+    out_html = ed.export_html(_os.path.join(tmp_html, "f.html"), budget_mb=60.0, max_px=256)
+    with open(out_html, encoding="utf8") as fh:
+        fig_meta = _json2.loads(fh.read().split('id="nd2v-fig">', 1)[1].split("</script>", 1)[0])
+    assert set(fig_meta["panels"]) == {pb, lut} and fig_meta["panels"][pb]["items"] == [iid, zid] \
+        and fig_meta["panels"][lut]["kind"] == "channels", fig_meta["panels"]
+    assert fig_meta["charts"][cid]["csv"].startswith("series") and fig_meta["cmaps"]["viridis"] \
+        and fig_meta["charts"][cid]["geometry"]["marks"], list(fig_meta["charts"])
+    assert wait(lambda: not ed.busy(), 60)
+    # deleting a driven image drops it from the link; deleting the panel drops the link
+    ed.delete_items([lut])
+    app.processEvents()
+    assert not any(ln.get("panel") == lut for ln in ed.document["links"])
+    assert ed.unlink_panel(pb, zid)
+    ed.delete_items([pb])
+    app.processEvents()
+    assert not any(ln.get("kind") == "drive" for ln in ed.document["links"]) \
+        and not ed._links, ed._links
+    ed.select([])
+    app.processEvents()
+
     # ── tables, legend, letters, style (V5.00 step 5) ─────────────────────────
     from nodelab_v2.figure_editor.items import LegendItem as _LegendItem
     from nodelab_v2.figure_editor.items import TableItem as _TableItem

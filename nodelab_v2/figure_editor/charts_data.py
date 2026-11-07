@@ -247,8 +247,8 @@ def chart_geometry(chart: Mapping[str, Any], series: Any, rect_mm: Sequence[floa
              "line_width": float(page.get("line_width", 1.0)),
              "marker_size": float(page.get("marker_size", 3.0)),
              "palette": str(page.get("palette", "colorblind")),
-             "grid": bool(page.get("grid", False)), "dark": bool(page.get("dark", False)),
-             "font": str(page.get("font", "sans"))}
+             "grid": page.get("grid", "y"), "spines": str(page.get("spines", "open")),
+             "dark": bool(page.get("dark", False)), "font": str(page.get("font", "sans"))}
     return C.chart_geometry(chart, series, rect_mm=rect_mm, style=style,
                             measure=measure_for(style), units=units)
 

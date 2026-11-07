@@ -457,13 +457,19 @@ page can hold — *Images*: Image, Montage, **Zoom-in** (a popout of the selecte
 centre, magnified beside it, with a dashed box on the parent and leader lines that follow
 it; Alt-drag a box on an image to choose the region yourself), Twin; *Annotate*: Text,
 Letter, Scale bar, Box, Line, Arrow, Measure; *Keys*: Colour bar, Histogram, Legend; *Data*:
-Chart, Table, Data block. A button is enabled when what it needs is there — an image
-selected on the page, an image or a table published upstream — and its tooltip says why
-otherwise; Image, Montage, Chart, Table and Data block open a menu when several sources
-qualify. A widget placed from the palette is exactly the item a drag, the Properties form
-or a template would have made. The toolbar's **Interactive HTML** writes the page as one
-self-contained interactive file and **Preview** shows that file in the page's place — item
-9 below.
+Chart, Table, Data block; *Controls* (2026-11-07): **Playback**, **Channels**, **Overlays**,
+**View** — the panels of the interactive page, item 9b below. A button is enabled when what
+it needs is there — an image selected on the page, an image or a table published upstream
+— and its tooltip says why otherwise; Image, Montage, Chart, Table and Data block open a
+menu when several sources qualify. A widget placed from the palette is exactly the item a
+drag, the Properties form or a template would have made. **Right-click** anything on the
+page for its menu (an image: zoom-in, twin, colour bar, histogram, legend, movie, *Link to
+a panel*; a chart: its axes, title, legend and plot cards; a panel: what it drives, its
+kind; everything: bring to front / send to back, duplicate, delete; the page itself: add,
+fit, re-letter, preview). While you drag an item, cyan **guides** show where its edges or
+centre line up with another item's or the page's. The toolbar's **▶ Preview** shows the
+page as its interactive export in the page's place and **Interactive HTML** writes it —
+item 9 below.
 
 1. **Start.** An empty Analysis page asks *What do you want to make?* — Overlay, Montage,
    Plot, Plot + Overlay (Table and Movie arrive later). Each card says what it needs and
@@ -510,7 +516,18 @@ self-contained interactive file and **Preview** shows that file in the page's pl
    angles. **Drag a column onto a chart** to make it the chart's Y (or value); the chart
    form in Properties picks the kind, the source or data entry, the table and the
    columns, the draw mode, error, fit, test, axis labels and ranges, legend and colour
-   map. **Hover a marker** of an XY chart: the status line reads the point's data and
+   map. **Double-click a part of the chart** (2026-11-07) to edit that part in place: the
+   **x axis** or the **y axis** (the band of tick labels and the axis label) opens a card
+   with what the chart *reads* — the Page Output or data entry — the table on it, the
+   column the axis stands for, its label, log scale and range (the y card adds the error);
+   the **title** opens the title and the chart kind; the **legend** what groups and colours
+   the series and where the legend sits; the **plot** the draw mode, error, fit, test,
+   bins and colour map. Every control is the Properties form's own, so an edit commits
+   with undo and the card follows the document (a kind change shows that kind's fields).
+   Charts draw with open spines (left and bottom only) and a faint horizontal grid by
+   default; the page form's *Chart axes* and *Chart grid* box them or clear it, and markers
+   carry a thin halo in the page colour so overlapping series stay readable. **Hover a
+   marker** of an XY chart: the status line reads the point's data and
    its object id, and that object is ringed on every image of the same source on the
    page (or on the targets of a *highlight* link) — the plot and the image read the same
    result. **Filter / summarise** on a chart gives it a **data entry**: its source's table
@@ -543,15 +560,40 @@ self-contained interactive file and **Preview** shows that file in the page's pl
    **Interactive HTML** (2026-11-05; the toolbar's own button, also under Export ▾) writes
    the page as one self-contained file with every image item **live** — the reader scrubs
    T / Z / M, re-windows, toggles the layers and reads pixels inside the page's layout, a
-   popout with its parent — and every chart answering a hover with its data
+   popout with its parent
    ([§11](#exporting-an-interactive-html-view--export-html--html-and-export--interactive-html-2026-11-05)).
-   **Preview** beside it builds that export at a preview budget (512 px per image, 150 MB
-   in all — a few seconds) and shows it **in the page's place**, so you scrub and re-window
-   exactly what a reader will get; the bar above it says when it was built and goes amber
-   when the page is edited under it (**↻ Rebuild**), **Open in browser** shows the same
-   file there, **Save as…** writes the export at the page's full resolution, ✕ returns to
-   the page. The preview is a QtWebEngine view; without QtWebEngine (or with
-   `NODELAB_WEBVIEW=0`) the file opens in your browser instead and the page stays.
+   On that page (2026-11-07) every live image and every chart has a **⋯** in its top-right
+   corner (also the right-click) that lists what it can do: for an image, **Playback**
+   (scrub and play M / T / Z), **Channels & LUTs** (a histogram per channel with its
+   window, gamma and colour), **Overlays** (the layers and their looks), **View & export**
+   (fit, 1:1, save PNG, scale bar, timestamp), the pixel readout, split channels — each
+   panel opens as a floating card beside the image that you drag by its header and close
+   with ✕; for a chart, the values as CSV, the chart as SVG, and each series to show or
+   hide. Charts are **drawn live** on the page from the same geometry the editor paints:
+   hover a marker for its values (and its object id), click a legend entry to hide that
+   series. **▶ Preview** beside the button builds that export at a preview budget (512 px
+   per image, 150 MB in all — a few seconds) and shows it **in the page's place**, so you
+   scrub and re-window exactly what a reader will get; the bar above it says when it was
+   built and goes amber when the page is edited under it (**↻ Rebuild**), **Open in
+   browser** shows the same file there, **Save as…** writes the export at the page's full
+   resolution, ✕ returns to the page. The preview is off while you edit: the links between
+   panels and images (item 9b) show on the page and not on the export. The preview is a
+   QtWebEngine view; without QtWebEngine (or with `NODELAB_WEBVIEW=0`) the file opens in
+   your browser instead and the page stays.
+9b. **Panels on the page** (2026-11-07). The *Controls* widgets place the same four panels
+   **on the page** as items — **Playback**, **Channels**, **Overlays**, **View** — so the
+   export carries them where you put them, driving the images you tie them to. A panel has
+   a **port** on its right edge: drag it onto an image to link them (a cyan connector shows
+   the link on the page; it is editor furniture and never exported), or tick the images
+   under *Drives* in Properties, or right-click an image → *Link to a panel*. One Playback
+   panel linked to two page outputs of the same frames — a labels image and a tracking
+   image — scrubs and plays **both** on every axis they share (the strips cover the
+   frames the images have in common; an image without that axis stays put); a Channels
+   panel linked to several images re-windows them together. Placing a Control with an
+   image selected links it at once. On the page the panel is drawn as the HTML page will
+   draw it (the strips with the page cursor on them, the histograms with their windows);
+   the PNG and PDF exports leave its rectangle empty — a control is not a picture.
+   Properties: the kind, a title, the axes a Playback panel offers, its frames per second.
    **Bundle** writes the PNG and an SVG plus, beside them, `<stem>.figure.json` (the
    document), `<stem>.legend.txt` (the generated legend paragraph — objective, pixel
    size, z step, interval, channels, scale bars, display ranges, what each panel shows),

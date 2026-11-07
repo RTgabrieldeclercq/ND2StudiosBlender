@@ -66,7 +66,7 @@ Resolve the *code* conflicts first, then the generated files, then regenerate:
 
 | File | Resolution |
 |---|---|
-| `nodegraph/selftest.py` | Both sides appended tests at the end. Keep **both** hunks, in either order. Then run the selftest. |
+| `nodegraph/selftest.py` | Both sides appended tests at the end. Keep **both** hunks, in either order. Then run the selftest. A new test goes **above** the `if __name__ == "__main__":` guard, not after it: `main()` runs from that guard, so a `def` below it is not bound yet and `python -m nodegraph.selftest` dies with `NameError` while an import-then-call passes (2026-11-07). |
 | `nodegraph/catalog/__init__.py` | Both sides added import lines. Keep **both**. |
 | `codemap/gen/*`, `codemap/STATE.md` | **Never hand-merge.** `git checkout --theirs codemap/gen codemap/STATE.md` then `.venv\Scripts\python.exe scripts/_codemap.py write`. Read `git diff codemap/` — an unexpected line is a finding. |
 | `scripts/catalog_baseline.json` | **Never hand-merge.** After the code is resolved: `.venv\Scripts\python.exe scripts/_catalog_snapshot.py save`, then re-run with no argument and expect `CATALOG IDENTICAL`. |

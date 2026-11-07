@@ -36783,6 +36783,7 @@ def main() -> int:
     test_figure_headless_render()
     test_figure_data()
     test_htmlview()
+    test_figure_panels()
     print("\nALL NODEGRAPH SELF-TESTS PASSED")
     return 0
 
@@ -38061,6 +38062,134 @@ def test_htmlview() -> None:
         "Viewer's look fields, projection / window / frames grammar, the byte budget "
         "refuses, a self-contained page, io.write_html as a tap with its refusals, and a "
         "headless figure page with its image live and its chart")
+
+
+def test_figure_panels() -> None:
+    """The interactive panels (2026-11-07): a ``panel`` item (playback / channels /
+    overlays / view) normalizes with its axes and fps, a ``drive`` link ties it to the
+    images it drives and is refused for a chart, a non-panel, an empty list or a second
+    link on one panel; the lookups answer; the page's chart look (open spines, a y grid,
+    marker halos) validates and shows in the geometry, boxed on request and always for a
+    heat map; the HTML page carries the panels and a chart's CSV; the JavaScript ships the
+    panel builders, the viewer group and the live chart view the page boots."""
+    import json as _json
+    import os as _os
+    from nodegraph.figure import charts as C, schema as S, series as SR
+    from nodegraph.htmlview import figure_html
+
+    doc = S.new_document("overlay")
+    doc["sources"] = [{"id": "s", "source": "pg1:cells"}]
+    img = lambda i, x: {"id": i, "kind": "image", "rect_mm": [x, 0, 30, 20],   # noqa: E731
+                        "image": {"source": "s", "channels": [{"c": 0}]}}
+    doc["items"] = [img("a", 0), img("b", 40),
+                    {"id": "ch", "kind": "chart", "rect_mm": [80, 0, 40, 30],
+                     "chart": {"kind": "xy", "source": "s", "x": "x", "y": "y"}},
+                    {"id": "pb", "kind": "panel", "rect_mm": [0, 25, 50, 16],
+                     "panel": {"kind": "playback"}},
+                    {"id": "lut", "kind": "panel", "rect_mm": [60, 25, 50, 24],
+                     "panel": {"kind": "channels", "title": "LUTs", "axes": ["t"], "fps": 4}}]
+    doc["links"] = [{"kind": "drive", "panel": "pb", "items": ["a", "b"]}]
+    n = S.normalize(doc)
+    pb = S.item(n, "pb")["panel"]
+    assert pb == {"kind": "playback", "title": "", "axes": ["m", "t", "z"], "fps": 10.0}, pb
+    assert S.item(n, "lut")["panel"] == {"kind": "channels", "title": "LUTs", "axes": ["t"],
+                                         "fps": 4.0}
+    assert S.panel_targets(n, "pb") == ["a", "b"] and S.panels_of(n, "a") == ["pb"] \
+        and S.panels_of(n, "ch") == [] and S.panel_targets(n, "lut") == [] \
+        and S.drive_link(n, "lut") is None and S.drive_link(n, "pb")["items"] == ["a", "b"]
+    assert any(ln["kind"] == "drive" for ln in S.links_of(n, "a")) \
+        and any(ln["kind"] == "drive" for ln in S.links_of(n, "pb"))
+    for bad, msg in (({"kind": "drive", "panel": "pb", "items": ["ch"]}, "is a chart"),
+                     ({"kind": "drive", "panel": "a", "items": ["b"]}, "is a image"),
+                     ({"kind": "drive", "panel": "lut", "items": []}, "at least 1"),
+                     ({"kind": "drive", "panel": "pb", "items": ["a"]}, "already has")):
+        d2 = _json.loads(_json.dumps(doc))
+        d2["links"].append(bad)
+        try:
+            S.normalize(d2)
+            raise AssertionError(f"a bad drive link must be refused: {msg}")
+        except S.FigureError as exc:
+            assert msg in str(exc), (msg, exc)
+    d3 = _json.loads(_json.dumps(doc))
+    S.item(d3, "pb")["panel"]["kind"] = "foo"
+    try:
+        S.normalize(d3)
+        raise AssertionError("an unknown panel kind must be refused")
+    except S.FigureError as exc:
+        assert "panel.kind" in str(exc), exc
+    # the page's chart look
+    assert n["page"]["spines"] == "open" and n["page"]["grid"] == "y"
+    d4 = _json.loads(_json.dumps(doc))
+    d4["page"] = {"grid": True, "spines": "box"}
+    n4 = S.normalize(d4)
+    assert n4["page"]["grid"] == "xy" and n4["page"]["spines"] == "box"
+    d4["page"] = {"grid": "zz"}
+    try:
+        S.normalize(d4)
+        raise AssertionError("a bad grid must be refused")
+    except S.FigureError as exc:
+        assert "page.grid" in str(exc), exc
+    # the geometry: open spines, a y grid under the data, a halo on every marker
+    style = {"font_pt": 8, "line_width": 1, "marker_size": 3, "palette": "colorblind",
+             "dark": False}
+    ch = S.chart_defaults()
+    ch.update(kind="xy")
+    ser = SR.xy_series([0, 1, 2], [1, 2, 3], ["a"] * 3, "sem")
+    g = C.chart_geometry(ch, ser, rect_mm=[0, 0, 85, 65], style=style)
+    roles = [m["role"] for m in g["marks"]]
+    assert roles[0] == "grid" and "spines" in roles, roles
+    axes_mark = next(m for m in g["marks"] if m["role"] == "axes")
+    assert axes_mark["stroke"] is None, axes_mark
+    spines = next(m for m in g["marks"] if m["role"] == "spines")
+    assert len(spines["segs_mm"]) == 2 and spines["stroke"] == g["fg"]
+    grid = next(m for m in g["marks"] if m["role"] == "grid")
+    assert all(a[1] == b[1] for a, b in grid["segs_mm"]), "a y grid is horizontal lines"
+    mk = next(m for m in g["marks"] if m["kind"] == "markers")
+    assert mk["stroke"] == "#ffffff" and mk["stroke_pt"] == 0.35, mk
+    g2 = C.chart_geometry(ch, ser, rect_mm=[0, 0, 85, 65],
+                          style=dict(style, spines="box", grid=""))
+    roles2 = [m["role"] for m in g2["marks"]]
+    assert "grid" not in roles2 and "spines" not in roles2 \
+        and next(m for m in g2["marks"] if m["role"] == "axes")["stroke"] == g2["fg"]
+    gd = C.chart_geometry(ch, ser, rect_mm=[0, 0, 85, 65], style=dict(style, dark=True))
+    assert next(m for m in gd["marks"] if m["kind"] == "markers")["stroke"] == "#1c1f24"
+    rows, cols, mat = SR.heatmap_grid([0, 0, 1, 1], [0, 1, 0, 1], [1, 2, 3, 4])
+    gh = C.chart_geometry(dict(S.chart_defaults(), kind="heatmap"), (rows, cols, mat),
+                          rect_mm=[0, 0, 85, 65], style=style)
+    assert next(m for m in gh["marks"] if m["role"] == "axes")["stroke"] == gh["fg"] \
+        and "spines" not in [m["role"] for m in gh["marks"]], "a heat map stays boxed"
+    gb = C.chart_geometry(dict(S.chart_defaults(), kind="bar"),
+                          SR.bar_series(["a", "b"], [1, 2]),
+                          rect_mm=[0, 0, 85, 65], style=style)
+    assert next(m for m in gb["marks"] if m["role"] == "bars")["stroke"] is None
+    # the page
+    fig = {"title": "t", "written": "w",
+           "page": {"width_mm": 120.0, "height_mm": 50.0, "font_pt": 8.0, "font": "sans",
+                    "dark": True},
+           "svg": "<svg/>", "views": {},
+           "charts": {"ch": {"rect_mm": [80, 0, 40, 30], "geometry": g,
+                             "series": [{"label": "a", "rows": None}], "csv": "x,y\n1,2\n"}},
+           "panels": {"pb": {"rect_mm": [0, 25, 50, 16], "kind": "playback", "title": "",
+                             "axes": ["m", "t", "z"], "fps": 10.0, "items": ["a", "b"]}},
+           "links": [], "cmaps": {"viridis": [[68, 1, 84], [253, 231, 37]]}}
+    html = figure_html(fig)
+    meta = _json.loads(html.split('id="nd2v-fig">', 1)[1].split("</script>", 1)[0])
+    assert meta["panels"]["pb"]["items"] == ["a", "b"] and meta["charts"]["ch"]["csv"] == "x,y\n1,2\n" \
+        and "svg" not in meta and meta["page"]["dark"] is True and meta["cmaps"]["viridis"]
+    assert 'class="nd2v-sheet"' in html and 'nd2v-figure dark"' in html \
+        and "ND2V.mountFigure(" in html and "on a panel lists what it can do" in html
+    js_path = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "htmlview", "viewer.js")
+    with open(js_path, encoding="utf-8") as fh:
+        js = fh.read()
+    for needle in ("ND2V.panels = PANELS", "ND2V.ChartView = ChartView", "ND2V.ViewerGroup",
+                   "function sharedFrames", "fig.panels", "class ChartView",
+                   "function playbackPanel", "function channelsPanel", "function overlaysPanel",
+                   "function viewPanel", "openPanel(kind)", "floatCard(", "nd2v-more"):
+        assert needle in js, f"viewer.js lacks {needle!r}"
+    _ok("figure panels (2026-11-07): panel items and drive links normalize, lookups answer, bad "
+        "links refused by name; the chart look validates (open spines, y grid, marker halos; "
+        "boxed on request and for a heat map); the page carries panels and a chart's CSV; "
+        "viewer.js ships the panel builders, the viewer group and the live chart view")
 
 
 if __name__ == "__main__":

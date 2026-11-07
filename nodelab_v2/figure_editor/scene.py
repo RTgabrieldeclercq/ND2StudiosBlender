@@ -17,8 +17,8 @@ import math
 from typing import Any, Callable, List, Optional, Sequence, Tuple
 
 from PySide6.QtCore import QPointF, QRectF, QSize, QSizeF, Qt, Signal
-from PySide6.QtGui import (QBrush, QColor, QImage, QPageSize, QPainter, QPdfWriter, QPen,
-                           QTransform)
+from PySide6.QtGui import (QBrush, QColor, QImage, QPageSize, QPainter, QPainterPath,
+                           QPdfWriter, QPen, QTransform)
 from PySide6.QtWidgets import QGraphicsScene, QGraphicsView
 
 from nodelab_v2 import theme as T
@@ -47,6 +47,15 @@ class FigureScene(QGraphicsScene):
     geometry_edited = Signal(str, object)
     #: a key the page handles: ``delete``, ``nudge`` (with ``(dx_mm, dy_mm)``)
     key_action = Signal(str, object)
+    #: an item was double-clicked: ``(item id, region)`` — a chart names ``x_axis`` /
+    #: ``y_axis`` / ``title`` / ``legend`` / ``plot``, the rest ``""`` (2026-11-07)
+    item_double_clicked = Signal(str, str)
+    #: a panel's port was dropped on an image: ``(panel id, image id)``
+    link_dropped = Signal(str, str)
+    #: a drive connector was right-clicked: ``(panel id, image id, global QPoint)``
+    link_context = Signal(str, str, object)
+    #: the page was right-clicked: ``(item id or "", global QPoint)``
+    context_requested = Signal(str, object)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -57,7 +66,101 @@ class FigureScene(QGraphicsScene):
         self.snap = True
         #: True while :meth:`render_page` draws — items leave out their selection furniture
         self.exporting = False
+        #: True while the page is drawn for the interactive HTML export: charts paint
+        #: only their letter (the page draws them live), panels paint nothing anyway
+        self.live_charts = False
+        self._guides: List[Tuple[bool, float]] = []       # (vertical?, scene coordinate)
+        self._link_drag: Optional[Tuple[Any, QPointF, QPointF]] = None   # (panel, from, to)
         self.set_page(85.0, 65.0)
+
+    # ── alignment guides (2026-11-07) ──────────────────────────────────────────
+    def show_guides(self, item: Any) -> None:
+        """Guides where the edges or centre of the item being dragged line up (within
+        0.4 mm) with another item's — drawn in the foreground, cleared with ``None``."""
+        guides: List[Tuple[bool, float]] = []
+        if item is not None:
+            tol = mm(0.4)
+            r = item.sceneBoundingRect()
+            mine_x = (r.left(), r.center().x(), r.right())
+            mine_y = (r.top(), r.center().y(), r.bottom())
+            page = self.page_rect()
+            others = [page]
+            for it in self.items():
+                if it is item or not hasattr(it, "item_id") or it.isSelected():
+                    continue
+                others.append(it.sceneBoundingRect())
+            for o in others:
+                for ox in (o.left(), o.center().x(), o.right()):
+                    if any(abs(ox - x) <= tol for x in mine_x):
+                        guides.append((True, ox))
+                for oy in (o.top(), o.center().y(), o.bottom()):
+                    if any(abs(oy - y) <= tol for y in mine_y):
+                        guides.append((False, oy))
+        if guides != self._guides:
+            self._guides = guides
+            self.update()
+
+    def drawForeground(self, painter: QPainter, rect: QRectF) -> None:   # noqa: N802
+        if self.exporting:
+            return
+        page = self.page_rect().adjusted(-mm(6), -mm(6), mm(6), mm(6))
+        if self._guides:
+            pen = QPen(T.ACCENT, 0)
+            pen.setCosmetic(True)
+            pen.setStyle(Qt.DashLine)
+            painter.setPen(pen)
+            for vertical, v in self._guides:
+                if vertical:
+                    painter.drawLine(QPointF(v, page.top()), QPointF(v, page.bottom()))
+                else:
+                    painter.drawLine(QPointF(page.left(), v), QPointF(page.right(), v))
+        if self._link_drag is not None:
+            _item, a, b = self._link_drag
+            pen = QPen(T.ACCENT, 0)
+            pen.setCosmetic(True)
+            pen.setWidthF(1.6)
+            painter.setPen(pen)
+            painter.setBrush(Qt.NoBrush)
+            path = QPainterPath(a)
+            dx = max(mm(6), abs(b.x() - a.x()) * 0.5)
+            path.cubicTo(QPointF(a.x() + dx, a.y()), QPointF(b.x() - dx, b.y()), b)
+            painter.drawPath(path)
+            painter.setBrush(QBrush(T.ACCENT))
+            painter.setPen(Qt.NoPen)
+            painter.drawEllipse(b, mm(0.8), mm(0.8))
+
+    # ── linking a panel to an image by dragging its port (2026-11-07) ──────────
+    def begin_link_drag(self, item: Any, pos: QPointF) -> None:
+        start = item.mapToScene(item.port_pos()) if hasattr(item, "port_pos") else QPointF(pos)
+        self._link_drag = (item, start, QPointF(pos))
+        self.update()
+
+    def update_link_drag(self, pos: QPointF) -> None:
+        if self._link_drag is not None:
+            item, a, _b = self._link_drag
+            self._link_drag = (item, a, QPointF(pos))
+            self.update()
+
+    def end_link_drag(self, pos: QPointF) -> Optional[str]:
+        """Finish the drag: the image item under ``pos`` (not a montage) is linked;
+        returns its id, or ``None``."""
+        if self._link_drag is None:
+            return None
+        panel, _a, _b = self._link_drag
+        self._link_drag = None
+        self.update()
+        for it in self.items(pos):
+            while it is not None and not hasattr(it, "item_id"):
+                it = it.parentItem()
+            if it is None or it is panel:
+                continue
+            if it.spec.get("kind") == "image":
+                self.link_dropped.emit(panel.item_id, it.item_id)
+                return str(it.item_id)
+        return None
+
+    def link_dragging(self) -> bool:
+        return self._link_drag is not None
 
     # ── the page ───────────────────────────────────────────────────────────────
     def set_page(self, w_mm: float, h_mm: float, *, dark: Optional[bool] = None,
@@ -313,6 +416,21 @@ class FigureView(QGraphicsView):
             else:
                 self.hovered.emit("", QPointF())
         super().mouseMoveEvent(e)
+
+    def contextMenuEvent(self, e) -> None:                                # noqa: N802
+        super().contextMenuEvent(e)          # a connector answers its own
+        if e.isAccepted():
+            return
+        sc = self.scene()
+        item = self.itemAt(e.pos())
+        while item is not None and not hasattr(item, "item_id"):
+            item = item.parentItem()
+        if isinstance(sc, FigureScene):
+            if item is not None and not item.isSelected():
+                sc.clearSelection()
+                item.setSelected(True)
+            sc.context_requested.emit(item.item_id if item is not None else "", e.globalPos())
+            e.accept()
 
     def mouseReleaseEvent(self, e) -> None:                               # noqa: N802
         if self._panning and e.button() == Qt.MiddleButton:
