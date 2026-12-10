@@ -144,79 +144,22 @@ def _measure_shape_columns(raster6: np.ndarray, names: Sequence[str], *,
                             out[p][int(lid)] = float(val)
     return out
 def _stage_position_columns(ds: Dataset, m: np.ndarray, x_um: np.ndarray, y_um: np.ndarray,
-                            z_index: np.ndarray, flip: Tuple[bool, bool] = (True, False)
-                            ) -> Dict[str, np.ndarray]:
-    """``stage_x_um``/``stage_y_um``/``stage_z_um`` — each row's LOCAL ``x_um``/``y_um``
-    (this field's own physical position) plus its multipoint's absolute corner
-    (:func:`nodegraph.placement.field_box`), and its absolute focus
-    (:func:`nodegraph.placement.z_um_of_slice`) at its own z-index ``z_index`` (a Point or
-    Label row's ``z`` column — an integer plane index or a subpixel centroid, whichever
-    ``z_um_of_slice`` was written to take; the two ``z_kind`` provenances are one code path
-    there exactly as they are for the local ``z_um`` above).
+                            z_index: np.ndarray, flip: Tuple[bool, bool] = (True, False),
+                            t: Optional[np.ndarray] = None) -> Dict[str, np.ndarray]:
+    """``stage_x_um``/``stage_y_um``/``stage_z_um`` for each row — its LOCAL ``x_um``/
+    ``y_um`` placed on its multipoint's absolute corner, and its focus at z-index
+    ``z_index`` in frame ``t`` (a Point or Label row's ``z`` column — an integer plane index
+    or a subpixel centroid; the two ``z_kind`` provenances are one code path there exactly as
+    they are for the local ``z_um``).
 
-    One :func:`field_box` call and two :func:`z_um_of_slice` samples per DISTINCT
-    multipoint, never per row — ``z_um_of_slice`` is affine in ``k``
-    (``z_nom + dir*(k-home)*step``), so sampling ``k=0`` and ``k=1`` recovers the intercept
-    and slope without a second copy of the ``z_home_index``/``z_bottom_to_top`` anchor math,
-    which must never drift from the one copy :mod:`nodegraph.placement` already owns.
-
-    NaN wherever the field cannot be placed (no ``pixel_size_um``, no stage log at all, or —
-    for Z only — no focus-log anchoring on a multi-slice stack): never a guessed 0, which is
-    a legal position, matching the rule :mod:`nodegraph.placement` itself follows.
-
-    **Handedness** (``flip``, 2026-10-13): whether the image's +x runs along stage −x and its
-    +y along stage −y — :data:`nodegraph.placement.DEFAULT_FLIP`, the Stitch / Overlay /
-    Merge default. Until this the row was always placed as ``corner + x_um``, i.e. unflipped,
-    so on this scope every stage x was MIRRORED inside its field (up to ± half a field): one
-    bead seen from two overlapping fields got two stage positions. Measured on the IL-8 bead
-    data: with +x → −x, 1189 cross-field bead pairs coincide within 3 µm (median 0.74 µm);
-    unflipped, 58.
-
-    **Z after a Stitch** (2026-10-14). A mosaic is ONE field made of many, so Stitch drops
-    the per-position focus log (``stage_z_um``) and :func:`z_um_of_slice` has nothing to
-    anchor — every stitched row's ``stage_z_um`` came out NaN although ``origin_um``, the
-    transform-maintained corner :func:`field_box` already places X/Y from, still carries the
-    stack's lowest focus (``box.z0``; ``box.z1`` its highest). So when the log cannot place
-    the field and the box can, slice ``k`` sits ``k`` steps above ``z0`` — below ``z1`` on a
-    top-to-bottom stack — and a one-plane field sits at ``z0``. Seen on a 2×2 GFP spheroid
-    mosaic whose 3-D centroid had X/Y and no Z."""
-    from nodegraph.placement import field_box, z_um_of_slice
-    md, axes = ds.metadata, ds.axes
-    mi = np.asarray(m, dtype=np.int64)
-    zk = np.asarray(z_index, dtype=float)
-    n = mi.shape[0]
-    sx = np.full(n, np.nan)
-    sy = np.full(n, np.nan)
-    sz = np.full(n, np.nan)
-    for mv in np.unique(mi):
-        mv = int(mv)
-        if not (0 <= mv < axes.m):
-            continue
-        mask = mi == mv
-        box = field_box(md, axes, mv)
-        if box is not None:
-            sx[mask] = (box.x1 - x_um[mask]) if flip[0] else (box.x0 + x_um[mask])
-            sy[mask] = (box.y1 - y_um[mask]) if flip[1] else (box.y0 + y_um[mask])
-        z0 = z_um_of_slice(md, axes, mv, 0.0)
-        if z0 is None:
-            if box is None or box.z0 is None:
-                continue
-            if axes.z <= 1:
-                sz[mask] = box.z0
-                continue
-            step = (box.z1 - box.z0) / (axes.z - 1) if box.z1 is not None else 0.0
-            if not step > 0:
-                continue
-            up = bool(md.get("z_bottom_to_top", True))
-            sz[mask] = (box.z0 + step * zk[mask]) if up else (box.z1 - step * zk[mask])
-            continue
-        if axes.z <= 1:
-            sz[mask] = z0
-            continue
-        z1 = z_um_of_slice(md, axes, mv, 1.0)
-        if z1 is not None:
-            sz[mask] = z0 + (z1 - z0) * zk[mask]
-    return {"stage_x_um": sx, "stage_y_um": sy, "stage_z_um": sz}
+    The arithmetic is :func:`nodegraph.placement.stage_position_um`, which the Viewer's hover
+    readout also calls, so a pixel hovered and the same pixel measured report one stage
+    position. ``stage_z_um`` is the focus the microscope RECORDED for that frame where the
+    file logged one (:data:`nodegraph.placement.FRAME_Z_KEY` — Perfect Focus drift over time
+    is in it), else the planned focus anchored by the Z loop, else the corner a Stitch kept.
+    NaN wherever the row cannot be placed: never a guessed 0, which is a legal position."""
+    from nodegraph.placement import stage_position_um
+    return stage_position_um(ds.metadata, ds.axes, m, x_um, y_um, z_index, t=t, flip=flip)
 def _label_position_columns(ds: Dataset, layer: str, row_ids: np.ndarray, *,
                             px: float, zs: float, flip: Tuple[bool, bool] = (True, False)
                             ) -> Dict[str, np.ndarray]:
@@ -237,12 +180,15 @@ def _label_position_columns(ds: Dataset, layer: str, row_ids: np.ndarray, *,
 
     m_by_id, z_by_id = _by_id("m"), _by_id("z")
     y_by_id, x_by_id = _by_id("y"), _by_id("x")
+    t_by_id = _by_id("t")
     m = np.array([m_by_id.get(int(i), -1) for i in row_ids], dtype=np.int64)
+    t = np.array([t_by_id.get(int(i), -1) for i in row_ids], dtype=np.int64)
     z_px = np.array([z_by_id.get(int(i), np.nan) for i in row_ids], dtype=float)
     y_px = np.array([y_by_id.get(int(i), np.nan) for i in row_ids], dtype=float)
     x_px = np.array([x_by_id.get(int(i), np.nan) for i in row_ids], dtype=float)
     out = {"z_um": z_px * zs, "y_um": y_px * px, "x_um": x_px * px}
-    out.update(_stage_position_columns(ds, m, out["x_um"], out["y_um"], z_px, flip=flip))
+    out.update(_stage_position_columns(ds, m, out["x_um"], out["y_um"], z_px, flip=flip,
+                                       t=t))
     return out
 def _flip(ctx: EvalContext, ds: Optional[Dataset] = None) -> Tuple[bool, bool]:
     """The ``flip_x`` / ``flip_y`` handedness for the stage columns (defaults
@@ -623,7 +569,8 @@ def _measure_pixels(ctx: EvalContext, ds: Dataset, prov, *, on_raw: bool) -> Dat
     cols["y_um"] = y_um.astype(np.float32)
     cols["z_um"] = z_um.astype(np.float32)
     cols.update(_stage_position_columns(ds, rows["m"], x_um, y_um,
-                                        rows["z"].astype(float), flip=_flip(ctx, ds)))
+                                        rows["z"].astype(float), flip=_flip(ctx, ds),
+                                        t=rows["t"]))
     cols["intensity"] = intensity
     src_md = (ctx.input("raw").metadata if on_raw else ds.metadata) or {}
     for ch, name in enumerate(_channel_columns(src_md.get("channel_names") or (), n_c)):
@@ -714,6 +661,8 @@ def _measure_points(ctx: EvalContext, ds: Dataset, prov, *, on_raw: bool) -> Dat
     ``stage_x_um``/``stage_y_um``/``stage_z_um``  the ABSOLUTE microscope position — ``x_um``/
                                                ``y_um``/``z_um`` plus this row's multipoint's
                                                stage position (:func:`_stage_position_columns`);
+                                               ``stage_z_um`` is the focus RECORDED for the
+                                               row's own frame where the file logged one;
                                                NaN when the file carries no placement metadata
     ========================================  ==================================================
 
@@ -831,7 +780,7 @@ def _measure_points(ctx: EvalContext, ds: Dataset, prov, *, on_raw: bool) -> Dat
         "mean_intensity": vals,
     }
     out.update(_stage_position_columns(ds, mm, out["x_um"], out["y_um"], zf,
-                                       flip=_flip(ctx, ds)))
+                                       flip=_flip(ctx, ds), t=tt))
     # Re-emits the SAME Point layer with the new columns, so its z_kind provenance (§7b)
     # must be carried forward rather than clobbered with the StructureTable default
     # ("subpixel"), which would tell every downstream node this 2D cloud was volumetric.
@@ -1269,7 +1218,10 @@ register_node(
                 "Every branch also reports each row's absolute "
                 "`stage_x_um`/`stage_y_um`/`stage_z_um` microscope position, for comparing "
                 "objects across a multi-position acquisition (NaN when the file carries no "
-                "placement metadata). Optional `raw` input measures THOSE pixels instead "
+                "placement metadata). `stage_z_um` is the focus the microscope recorded for "
+                "the row's own frame (position, timepoint and slice) where the file logged "
+                "one, so Perfect Focus drift is in it; otherwise the planned focus. Optional "
+                "`raw` input measures THOSE pixels instead "
                 "(segment on enhanced, measure on raw); the structure, the labels and the "
                 "shape metrics always come from the main input.",
 )

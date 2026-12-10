@@ -69,7 +69,7 @@ from nodegraph.graph import Graph
 from nodegraph.memo import Memo
 from nodegraph.metadata import (
     MetaEnvelope, PER_POSITION_KEYS, SOURCE_CLOCK_KEY, SOURCE_FILE_KEY, SOURCE_PATH_KEY,
-    position_subset, shift_origin_um, stamp_source_file, time_subset)
+    position_subset, shift_origin_um, stamp_source_file, time_subset, z_home_after)
 from nodegraph.parallel import (
     memo_bytes, plane_cache_bytes, ram_budget, store_dir, tile_cache_bytes)
 from nodegraph.provider import (
@@ -1000,7 +1000,7 @@ _RAW_TAG = "\x00raw"
 
 
 def pinned_seed_metadata(env_md: Dict[str, Any], disp: Dict[str, Any], spin: Any,
-                         full_m: int, full_t: int) -> Dict[str, Any]:
+                         full_m: int, full_t: int, full_z: int = 0) -> Dict[str, Any]:
     """A source seed's payload metadata: its envelope plus the file's display dict, with a
     troubleshooting pin's subset applied to the MERGED result.
 
@@ -1012,7 +1012,13 @@ def pinned_seed_metadata(env_md: Dict[str, Any], disp: Dict[str, Any], spin: Any
     (2026-10-13) the same fix one axis over — without it a T pin left the seed with 8
     timestamps for 2 frames, the Viewer's overlay read another frame's time, and a
     Timeseries Builder below refused the clock as the wrong length and fell back to block
-    order. A list too short to subset is dropped, never padded."""
+    order. A list too short to subset is dropped, never padded.
+
+    The Z pick too (2026-12-10, ``full_z`` > 0): the display dict carries the Z-indexed
+    placement keys — ``z_home_index`` and every frame's recorded focus (``frame_z_um``) —
+    and a Z pin that left them whole had the hover readout and Measure place a pinned plane
+    at the HOME plane's focus. Re-subset through :func:`z_home_after`, the helper every
+    Z-narrowing node uses."""
     md = dict(env_md)
     md.update(disp or {})
     if spin is None:
@@ -1021,6 +1027,8 @@ def pinned_seed_metadata(env_md: Dict[str, Any], disp: Dict[str, Any], spin: Any
         spin[0] if spin[0] is not None else range(full_m), full_m))
     if spin[1] is not None:
         changes.update(time_subset(md, _picked(spin[1], full_t)))
+    if len(spin) > 2 and spin[2] and full_z > 0:
+        changes.update(z_home_after(md, _picked(spin[2], full_z)))
     md.update({k: v for k, v in changes.items() if v is not None})
     for k, v in changes.items():
         if v is None:
@@ -5230,7 +5238,7 @@ class EngineRunner(QObject):
         meta_seeds: Dict[str, MetaEnvelope] = {}
         for nid, cfg in job.sources.items():
             prov, env = self._resolve_source(nid, cfg, epoch=job.epoch)
-            full_m, full_t = int(env.axes.m), int(env.axes.t)
+            full_m, full_t, full_z = int(env.axes.m), int(env.axes.t), int(env.axes.z)
             spin = source_pin(job.pin, job.whole.get(nid, ()))
             if spin is not None:
                 prov, env = _pin_frames(prov, env, spin)
@@ -5239,7 +5247,7 @@ class EngineRunner(QObject):
             # plus the per-channel names/colours (`ingest.channel_display_seed`, V4.00 step
             # 11g). Merged by `pinned_seed_metadata`, which re-applies a pin's subset.
             disp = self._channel_display.get(self._node_source_key.get(nid), {})
-            md = pinned_seed_metadata(env.metadata, disp, spin, full_m, full_t)
+            md = pinned_seed_metadata(env.metadata, disp, spin, full_m, full_t, full_z)
             seeds[nid] = Dataset(axes=env.axes, metadata=md).with_image(prov)
             meta_seeds[nid] = env
         # Docked nodes are sources too (V2.18): the seed both satisfies the engine's

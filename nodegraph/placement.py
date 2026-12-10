@@ -10,7 +10,10 @@ index to a **position in the microscope's own µm frame**, and answers the quest
 * where is multipoint *m*'s field? (:func:`field_box`)
 * which of the OTHER file's multipoints cover it, and how much? (:func:`tiles_covering`)
 * which timepoints correspond, and how wrong is that pairing? (:func:`pair_timepoints`)
-* where in absolute Z does slice *k* sit? (:func:`z_um_of_slice`)
+* where in absolute Z does slice *k* sit? (:func:`z_um_of_slice`) — and where was it
+  actually focused when frame *t* was taken? (:func:`recorded_z_um`)
+* where on the stage is this voxel, in X, Y and Z? (:func:`stage_position_um`, shared by
+  ``analysis.measure`` and the Viewer's hover readout)
 
 **Everything here is best-effort and says so.** Each function returns ``None`` or an empty
 result when the file did not carry what it needs, and :func:`plan_placement` sorts the
@@ -49,6 +52,7 @@ import numpy as np
 
 __all__ = [
     "FieldBox", "SECONDS_PER_DAY", "field_box", "z_um_of_slice", "lateral_extent_um",
+    "FRAME_Z_KEY", "recorded_z_um", "stage_position_um",
     "overlap_fraction", "axis_map", "translate", "ALIGN_KEY", "tiles_covering", "pair_timepoints",
     "PlacementPlan", "plan_placement", "compose_secondary_plane", "pixel_window", "field_rect01",
     "paired_t",
@@ -285,6 +289,91 @@ def z_um_of_slice(md: Mapping[str, Any], axes: Any, m: int,
     return z_nom + direction * (float(k) - home) * step
 
 
+#: The per-FRAME focus log (2026-12-10): the Z drive position the microscope READ BACK when
+#: it took each frame — ``frame_z_um[m][t][k]`` µm, one list per position, per timepoint, per
+#: slice (``nodelab_v2.nd2_meta`` reads it from the ND2's per-frame event table).
+#:
+#: It exists because ``stage_z_um[m]`` is the PLANNED focus, read once per position, and the
+#: focus a frame was actually taken at moves away from it: Perfect Focus re-finds the
+#: coverslip every visit, so on the WellA3 GFP file one position's readback wanders 6-9 µm
+#: over 16 timepoints, and on the CRC Run 3 TFM stacks slice 0 wanders 16 µm over 19. A Z
+#: placed from the plan is right at T=0 and wrong by that drift at every later frame.
+#: Within one stack the readback steps with the slice (0.288 µm on the 640 file, linear to
+#: 0.04-0.07 µm; on Run 3 it strays 0.26-0.43 µm from a straight line).
+#:
+#: Read only when it describes the axes it is read against EXACTLY — ``len == m``, each
+#: position ``len == t``, each frame ``len == z`` — because it is positional three levels
+#: deep and a list left behind by a node that narrowed an axis would report another frame's
+#: focus. :mod:`nodegraph.metadata` reindexes it with M (``PER_POSITION_KEYS``), T
+#: (``time_subset``) and Z (``z_home_after``); anything else that changes an axis's length
+#: (a Z projection, a temporal stack) leaves a list this check refuses. A frame the file did
+#: not record is ``None`` in its cell, and that cell falls back to :func:`z_um_of_slice`.
+FRAME_Z_KEY = "frame_z_um"
+
+
+def _frame_z_row(md: Mapping[str, Any], axes: Any, m: int, t: int) -> Optional[Sequence]:
+    """The recorded focus of every slice of frame ``(m, t)``, or ``None`` when
+    :data:`FRAME_Z_KEY` is absent or does not describe ``axes`` exactly at that frame."""
+    log = md.get(FRAME_Z_KEY)
+    if not isinstance(log, (list, tuple)) or len(log) != int(getattr(axes, "m", 1) or 1):
+        return None
+    if not (0 <= int(m) < len(log)):
+        return None
+    per_t = log[int(m)]
+    if not isinstance(per_t, (list, tuple)) or len(per_t) != int(getattr(axes, "t", 1) or 1):
+        return None
+    if not (0 <= int(t) < len(per_t)):
+        return None
+    row = per_t[int(t)]
+    if not isinstance(row, (list, tuple)) or len(row) != max(1, int(getattr(axes, "z", 1) or 1)):
+        return None
+    return row
+
+
+def recorded_z_um(md: Mapping[str, Any], axes: Any, m: Any, t: Any, k: Any) -> np.ndarray:
+    """The RECORDED absolute focus (µm) at ``(m, t, k)`` from :data:`FRAME_Z_KEY` — arrays
+    in, array out, NaN wherever the log cannot say (absent, the wrong shape, an unrecorded
+    frame, an address outside the axes).
+
+    ``k`` may be fractional (a label centroid sits between planes): the value is then linear
+    between the two recorded neighbours, never a straight line through the whole stack, so a
+    stray plane stays where the microscope said it was. One pass per distinct ``(m, t)``
+    frame, never per row — a pixel table can be 10^6 rows over a few frames."""
+    mi = np.atleast_1d(np.asarray(m, dtype=np.int64))
+    ti = np.atleast_1d(np.asarray(t, dtype=np.int64))
+    kk = np.atleast_1d(np.asarray(k, dtype=float))
+    mi, ti, kk = np.broadcast_arrays(mi, ti, kk)
+    out = np.full(kk.shape, np.nan)
+    if not isinstance(md.get(FRAME_Z_KEY), (list, tuple)) or out.size == 0:
+        return out
+    n_t = max(1, int(getattr(axes, "t", 1) or 1))
+    n_m = max(1, int(getattr(axes, "m", 1) or 1))
+    live = np.flatnonzero((mi >= 0) & (mi < n_m) & (ti >= 0) & (ti < n_t) & np.isfinite(kk))
+    if live.size == 0:
+        return out
+    key = mi[live] * n_t + ti[live]
+    uk, inv = np.unique(key, return_inverse=True)
+    order = np.argsort(inv, kind="stable")
+    bounds = np.concatenate(([0], np.cumsum(np.bincount(inv, minlength=uk.size))))
+    for j, kv in enumerate(uk):
+        row = _frame_z_row(md, axes, int(kv) // n_t, int(kv) % n_t)
+        if row is None:
+            continue
+        zs = np.array([np.nan if v is None else v for v in row], dtype=float)
+        idx = live[order[bounds[j]:bounds[j + 1]]]
+        kc = kk[idx]
+        inside = (kc >= -0.5) & (kc <= zs.size - 0.5)
+        kc = np.clip(kc, 0.0, float(zs.size - 1))
+        lo = np.floor(kc).astype(np.int64)
+        hi = np.minimum(lo + 1, zs.size - 1)
+        w = kc - lo
+        # `w > 0` guard: an integer plane reads its own cell alone, so an unrecorded
+        # NEIGHBOUR cannot turn a recorded plane into NaN through a 0-weight product.
+        val = np.where(w > 0, zs[lo] + w * (zs[hi] - zs[lo]), zs[lo])
+        out[idx] = np.where(inside, val, np.nan)
+    return out
+
+
 #: Namespaced, non-calibration key holding `registration.align_to`'s measured correction —
 #: a list of ``[dy_um, dx_um]``, one per multipoint (`wire-node-v2` §7b stamp-and-inherit).
 #:
@@ -360,6 +449,88 @@ def field_box(md: Mapping[str, Any], axes: Any, m: int) -> Optional[FieldBox]:
     return FieldBox(y0=cy - 0.5 * h + ady, y1=cy + 0.5 * h + ady,
                     x0=cx - 0.5 * w + adx, x1=cx + 0.5 * w + adx,
                     z0=z_lo, z1=z_hi)
+
+
+def stage_position_um(md: Mapping[str, Any], axes: Any, m: Any, x_um: Any, y_um: Any,
+                      z_index: Any, t: Any = None,
+                      flip: Tuple[bool, bool] = (True, False)) -> Dict[str, np.ndarray]:
+    """``stage_x_um``/``stage_y_um``/``stage_z_um`` — the ABSOLUTE microscope position of
+    points given by multipoint ``m``, LOCAL ``x_um``/``y_um`` (this field's own physical
+    position, ``pixel * pixel_size_um``), z-index ``z_index`` (an integer plane or a subpixel
+    centroid) and timepoint ``t``. Arrays in, arrays out, NaN wherever a value cannot be
+    placed — never a guessed 0, which is a legal position.
+
+    The ONE copy of this arithmetic: ``analysis.measure`` writes its stage columns with it
+    and the Viewer's hover readout calls it for the pixel under the pointer, so a pixel
+    hovered and the same pixel measured cannot disagree (moved here from measure 2026-12-10,
+    when the hover's own copy was found to place X mirrored inside the field).
+
+    **X/Y**: the multipoint's absolute corner (:func:`field_box`) plus the local offset.
+    **Handedness** (``flip``, 2026-10-13): whether image +x runs along stage −x and +y along
+    stage −y — :data:`DEFAULT_FLIP`, the Stitch / Overlay / Merge default. Placed unflipped,
+    every stage x on this scope was MIRRORED inside its field (up to ± half a field): one
+    bead seen from two overlapping fields got two stage positions. Measured on the IL-8 bead
+    data: with +x → −x, 1189 cross-field bead pairs coincide within 3 µm (median 0.74 µm);
+    unflipped, 58.
+
+    **Z**, in order of precedence:
+
+    1. The RECORDED focus of that very frame (:func:`recorded_z_um`, :data:`FRAME_Z_KEY`)
+       where ``t`` is given and the file logged it — what the Z drive read back, so Perfect
+       Focus drift over time and a stray plane inside a stack are both in the number.
+    2. The PLANNED focus (:func:`z_um_of_slice`): ``stage_z_um[m]`` anchored to slice ``k``
+       by the ``ZStackLoop``. One :func:`field_box` call and two samples per DISTINCT
+       multipoint, never per row — it is affine in ``k``, so ``k=0`` and ``k=1`` recover the
+       intercept and slope without a second copy of the anchor math.
+    3. **After a Stitch** (2026-10-14) — a mosaic is ONE field made of many, so the
+       per-position logs are gone, but ``origin_um`` (the transform-maintained corner
+       :func:`field_box` places X/Y from) still carries the stack's lowest focus
+       (``box.z0``; ``box.z1`` its highest): slice ``k`` sits ``k`` steps above ``z0`` —
+       below ``z1`` on a top-to-bottom stack — and a one-plane field sits at ``z0``.
+    """
+    mi = np.atleast_1d(np.asarray(m, dtype=np.int64))
+    x_um = np.atleast_1d(np.asarray(x_um, dtype=float))
+    y_um = np.atleast_1d(np.asarray(y_um, dtype=float))
+    zk = np.atleast_1d(np.asarray(z_index, dtype=float))
+    n = mi.shape[0]
+    sx = np.full(n, np.nan)
+    sy = np.full(n, np.nan)
+    sz = np.full(n, np.nan)
+    n_m = int(getattr(axes, "m", 1) or 1)
+    n_z = int(getattr(axes, "z", 1) or 1)
+    for mv in np.unique(mi):
+        mv = int(mv)
+        if not (0 <= mv < n_m):
+            continue
+        mask = mi == mv
+        box = field_box(md, axes, mv)
+        if box is not None:
+            sx[mask] = (box.x1 - x_um[mask]) if flip[0] else (box.x0 + x_um[mask])
+            sy[mask] = (box.y1 - y_um[mask]) if flip[1] else (box.y0 + y_um[mask])
+        z0 = z_um_of_slice(md, axes, mv, 0.0)
+        if z0 is None:
+            if box is None or box.z0 is None:
+                continue
+            if n_z <= 1:
+                sz[mask] = box.z0
+                continue
+            step = (box.z1 - box.z0) / (n_z - 1) if box.z1 is not None else 0.0
+            if not step > 0:
+                continue
+            up = bool(md.get("z_bottom_to_top", True))
+            sz[mask] = (box.z0 + step * zk[mask]) if up else (box.z1 - step * zk[mask])
+            continue
+        if n_z <= 1:
+            sz[mask] = z0
+            continue
+        z1 = z_um_of_slice(md, axes, mv, 1.0)
+        if z1 is not None:
+            sz[mask] = z0 + (z1 - z0) * zk[mask]
+    if t is not None:
+        rec = recorded_z_um(md, axes, mi, np.broadcast_to(
+            np.asarray(t, dtype=np.int64), mi.shape), zk)
+        sz = np.where(np.isfinite(rec), rec, sz)
+    return {"stage_x_um": sx, "stage_y_um": sy, "stage_z_um": sz}
 
 
 def overlap_fraction(a: FieldBox, b: FieldBox) -> float:

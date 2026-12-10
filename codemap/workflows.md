@@ -194,6 +194,12 @@ anchors: sym:nodelab_v2.runner.EngineRunner, file:nodelab_v2/ingest.py
    `frame_datetime` (2026-10-02; the Viewer's timestamp overlay and the Timeseries Builder
    read it), `stage_layout_source`, `acquisition_start`, and the per-M `position_name` —
    each best-effort, and dropped whole rather than padded when the file carries it short.
+   The stage log is `ingest.STAGE_KEYS`: per-M `stage_xy_um` (field centre) and
+   `stage_z_um` (the PLANNED focus), and since 2026-12-10 `frame_z_um[m][t][k]`, the focus
+   the Z drive READ BACK for every frame (`nd2_meta._frame_z_log`, one `f.events()` call;
+   `placement.FRAME_Z_KEY`). Perfect Focus moves the real focus 6-16 µm off the plan over a
+   time course, so `placement.stage_position_um` — the Viewer's hover and Measure's
+   `stage_z_um` alike — prefers the log for the frame under the cursor or the row.
    **The clock is UTC and rebuilt from frame 0's raw stamp** (2026-10-13,
    `nodelab_v2.nd2_acquisition.frame_jd`): `relativeTimeMs` runs from the start of the NIS
    *run* — shared by every file of a JOBS run — and the SDK's per-frame

@@ -42,6 +42,9 @@ rewritten; these are extra reads beside it:
   absolute Z at all. ``homeIndex=0, bottomToTop=True, stepUm=0.288`` puts slice *k* of the
   WellA3 640 stack at ``5971.96 + k*0.288`` µm, which is what reveals that the GFP plane at
   5999.74 µm falls INSIDE that stack, at slice ≈96 of 210.
+* ``frame_z_um`` (2026-12-10) — the focus the Z drive READ BACK for every frame,
+  ``[m][t][z]``, from the per-frame event table (:func:`_frame_z_log`). ``stage_z_um`` is
+  the plan; Perfect Focus moves the real focus 6-16 µm away from it over a time course.
 * ``bit_depth`` — the significant sensor depth (12 on these files, not 16).
   :func:`nodelab_v2.ingest.read_calibration` already read it separately off
   ``f.attributes``; reporting it here too keeps the two readers from disagreeing.
@@ -131,6 +134,59 @@ def _point_names(f, n_m):
     return names
 
 
+def _frame_z_log(f, m_axis, n_m, n_t, n_z):
+    """The focus the Z drive READ BACK for every frame, ``[m][t][z]`` µm — or ``[]`` when
+    the file's event table does not carry it (2026-12-10, an addition beside the vendored
+    parse).
+
+    ``stage_z_um`` above is one PLANNED focus per position, and the focus a frame was taken
+    at moves away from it: Perfect Focus re-finds the coverslip at every visit. On the
+    WellA3 GFP file one position's readback wanders 6-9 µm over 16 timepoints; on the CRC
+    Run 3 TFM stacks slice 0 wanders 16 µm over 19. Inside one stack the readback steps
+    with the slice, which is why it is kept per slice and not as one number per stack.
+
+    Read from ``f.events()`` — the per-frame table NIS writes (``Z Coord [µm]`` beside
+    ``T Index`` / ``P Index`` / ``Z Index``), one call for every frame (0.03-0.08 s on the
+    lab's files, 40 320 frames for the 640 stack) rather than one ``frame_metadata`` per
+    frame. A frame the table does not list (a run stopped early) is ``None`` in its cell;
+    a file whose table lacks the Z column, or the index column of an axis longer than one,
+    gets ``[]`` — no log, never a padded one.
+    """
+    import math
+    ev = _safe(lambda: f.events(orient="list"), default=None)
+    if not isinstance(ev, dict):
+        return []
+    zcol = next((k for k in ev if str(k).startswith("Z Coord")), None)
+    if zcol is None:
+        return []
+    zs = list(ev[zcol])
+
+    def _index(axis, n):
+        col = f"{axis} Index" if axis else None
+        if col and col in ev and len(ev[col]) == len(zs):
+            return [int(v) for v in ev[col]]
+        return [0] * len(zs) if n <= 1 else None
+
+    mi = _index(m_axis, n_m)
+    ti = _index("T", n_t)
+    zi = _index("Z", n_z)
+    if mi is None or ti is None or zi is None:
+        return []
+    n_m, n_t, n_z = max(1, int(n_m)), max(1, int(n_t)), max(1, int(n_z))
+    log = [[[None] * n_z for _ in range(n_t)] for _ in range(n_m)]
+    seen = 0
+    for m, t, k, v in zip(mi, ti, zi, zs):
+        try:
+            v = float(v)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(v) or not (0 <= m < n_m and 0 <= t < n_t and 0 <= k < n_z):
+            continue
+        log[m][t][k] = round(v, 3)
+        seen += 1
+    return log if seen else []
+
+
 def read_nd2_metadata_extended(filepath):
     """Return a dict of all the metadata fields ND2Studios surfaces.
 
@@ -145,7 +201,7 @@ def read_nd2_metadata_extended(filepath):
         camera_name, microscope_name,
         acquisition_start, frame_timestamps_s, frame_time_jd,
         stage_xy_um, stage_z_um, stage_layout_source,
-        z_home_index, z_bottom_to_top, bit_depth, loops
+        z_home_index, z_bottom_to_top, frame_z_um, bit_depth, loops
 
     ``stage_z_um`` / ``frame_time_jd`` / ``z_home_index`` / ``z_bottom_to_top`` /
     ``bit_depth`` are the placement vocabulary described in the module docstring. Every one
@@ -429,6 +485,9 @@ def read_nd2_metadata_extended(filepath):
             break
         out["z_home_index"] = z_home
         out["z_bottom_to_top"] = z_b2t
+
+        # 3b) The per-FRAME focus log (2026-12-10) — see `_frame_z_log`.
+        out["frame_z_um"] = _frame_z_log(f, m_axis, n_m, n_t, out["n_zslices"])
 
         # 4) Significant sensor depth (12 on the lab's files, not the 16 bits it occupies).
         # `nodelab_v2.ingest.read_calibration` reads this off `f.attributes` itself; it is

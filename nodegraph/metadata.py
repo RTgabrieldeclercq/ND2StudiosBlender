@@ -208,7 +208,7 @@ def image_math(env: MetaEnvelope, params: Mapping, modes: Mapping) -> MetaEnvelo
 #: pass cannot see, so they are retired at edit time and the payload restates ``origin_um``
 #: per window (``util.crop_region``).
 _CROP_REGION_GEOMETRY_KEYS: Tuple[str, ...] = (
-    "origin_um", "stage_xy_um", "stage_z_um", "__align_um__", "align_to_ncc")
+    "origin_um", "stage_xy_um", "stage_z_um", "frame_z_um", "__align_um__", "align_to_ncc")
 
 
 def crop_region(env: MetaEnvelope, params: Mapping, modes: Mapping) -> MetaEnvelope:
@@ -392,12 +392,25 @@ def shift_origin_um(env: MetaEnvelope, dz: float = 0.0, dy: float = 0.0,
 #:   indexed by M on the outside and by T on the inside, so it is a member of this family
 #:   (a position subset reindexes the outer list) AND reindexed by :func:`time_subset`.
 #:
+#: * ``frame_z_um`` (2026-12-10, :data:`FRAME_Z_KEY`) — the focus the Z drive READ BACK for
+#:   every frame, ``[m][t][k]``: what ``stage_z_um`` (the PLANNED focus, one per position)
+#:   cannot say once Perfect Focus has moved it. Indexed by M on the outside, T in the
+#:   middle and Z inside, so it is a member here AND reindexed by :func:`time_subset` and
+#:   :func:`z_home_after`; a node that collapses T drops it (:func:`drop_time_lists`).
+#:
 #: ``frame_time_jd`` is deliberately ABSENT: it is indexed by T, not M.
 PER_POSITION_KEYS: Tuple[str, ...] = (
     "origin_um", "stage_xy_um", "stage_z_um", "__align_um__", "align_to_ncc",
     "source_file", "source_path", "position_group", "position_name", "position_index",
-    "source_frame_time_jd",
+    "source_frame_time_jd", "frame_z_um",
 )
+
+#: The per-M metadata key holding each FRAME's recorded focus, ``frame_z_um[m][t][k]`` µm
+#: (see :data:`PER_POSITION_KEYS`). The reader is :func:`nodegraph.placement.recorded_z_um`,
+#: which names the same string as :data:`nodegraph.placement.FRAME_Z_KEY`; it is spelled
+#: twice only because this module imports :mod:`nodegraph.placement` lazily, and
+#: ``selftest::test_frame_z_log`` asserts the two agree.
+FRAME_Z_KEY = "frame_z_um"
 
 #: The per-M metadata key naming each position's GROUP — the specimen/mosaic it belongs to
 #: (see :data:`PER_POSITION_KEYS`). Named once here so the detector, the node, the GUI loader
@@ -602,11 +615,12 @@ def time_subset(metadata: Mapping[str, Any], keep: Sequence[int]) -> Dict[str, A
             continue
         changes[key] = ([vals[i] for i in keep] if all(0 <= i < len(vals) for i in keep)
                         else None)
-    per_m = metadata.get(SOURCE_CLOCK_KEY)
-    if isinstance(per_m, (list, tuple)):
-        ok = all(isinstance(v, (list, tuple)) and all(0 <= i < len(v) for i in keep)
-                 for v in per_m)
-        changes[SOURCE_CLOCK_KEY] = [[v[i] for i in keep] for v in per_m] if ok else None
+    for key in (SOURCE_CLOCK_KEY, FRAME_Z_KEY):
+        per_m = metadata.get(key)
+        if isinstance(per_m, (list, tuple)):
+            ok = all(isinstance(v, (list, tuple)) and all(0 <= i < len(v) for i in keep)
+                     for v in per_m)
+            changes[key] = [[v[i] for i in keep] for v in per_m] if ok else None
     return changes
 
 
@@ -868,12 +882,13 @@ def drop_time_lists(metadata: Mapping[str, Any]) -> Dict[str, Any]:
     text, :data:`FRAME_TIME_S_KEY`, a bundle's per-file clocks) and for ``dt_s`` — what a
     node that REDUCES T to one frame applies (a temporal stack): the result is no single
     moment, so any one frame's time would be believed and be wrong."""
-    keys = (*PER_TIME_KEYS, SOURCE_CLOCK_KEY, "dt_s")
+    keys = (*PER_TIME_KEYS, SOURCE_CLOCK_KEY, FRAME_Z_KEY, "dt_s")
     return {k: None for k in keys if (metadata or {}).get(k) is not None}
 
 
 def z_home_after(metadata: Mapping[str, Any], keep: Sequence[int]) -> Dict[str, Any]:
-    """``{"z_home_index": …}`` for a Z axis subset to ``keep``, or ``{}`` if nothing to say.
+    """The Z-indexed changes for a Z axis subset to ``keep`` — ``{"z_home_index": …,
+    "frame_z_um": …}``, each present only if ``metadata`` carries it — or ``{}``.
 
     ``z_home_index`` names WHICH slice ``stage_z_um`` is the focus of
     (:data:`nodelab_v2.ingest.PLACEMENT_KEYS`), so it is an index into the z axis and a
@@ -881,16 +896,32 @@ def z_home_after(metadata: Mapping[str, Any], keep: Sequence[int]) -> Dict[str, 
     home plane was cropped away there is no such position, and the key is dropped rather
     than left pointing at whichever plane inherited its old number — the same
     stale-positional-index failure :func:`position_subset` guards on M.
+
+    :data:`FRAME_Z_KEY` (2026-12-10) is reindexed at its innermost level — every frame's
+    recorded focus keeps only the kept planes, in ``keep``'s order — so a single plane
+    picked out of a stack still knows the focus it was taken at, even when the home plane
+    did not survive. A frame too short to cover ``keep`` drops the whole key.
     """
-    home = metadata.get("z_home_index")
-    if home is None:
-        return {}
-    try:
-        idx = int(home)
-    except (TypeError, ValueError):
-        return {}
+    out: Dict[str, Any] = {}
     picks = [int(z) for z in keep]
-    return {"z_home_index": picks.index(idx) if idx in picks else None}
+    home = metadata.get("z_home_index")
+    if home is not None:
+        try:
+            idx = int(home)
+        except (TypeError, ValueError):
+            idx = None
+        if idx is not None:
+            out["z_home_index"] = picks.index(idx) if idx in picks else None
+    log = metadata.get(FRAME_Z_KEY)
+    if isinstance(log, (list, tuple)):
+        try:
+            out[FRAME_Z_KEY] = [[[row[k] for k in picks] for row in per_t] for per_t in log]
+        except (TypeError, IndexError):
+            out[FRAME_Z_KEY] = None
+        else:
+            if any(k < 0 for k in picks):
+                out[FRAME_Z_KEY] = None
+    return out
 
 
 def drop_position_keys(metadata: Mapping[str, Any]) -> Dict[str, Any]:
@@ -2177,6 +2208,28 @@ _CHAIN_GEOMETRY: Dict[str, Tuple[Optional[Callable[[Any], Tuple[float, float]]],
 }
 
 
+def _chain_frame_z(members: Sequence[ChainMember]) -> Optional[List[List[Any]]]:
+    """:data:`FRAME_Z_KEY` for a chain onto T: for each output position, every member's
+    frames of it in member order, each member contributing its OWN T extent — or ``None``
+    when any member cannot say, or the members do not contribute the same positions."""
+    slices = _chain_slices(members, FRAME_Z_KEY)
+    if slices is None or not members:
+        return None
+    n = int(members[0].count)
+    if any(int(mm.count) != n for mm in members):
+        return None
+    out: List[List[Any]] = []
+    for j in range(n):
+        frames: List[Any] = []
+        for sl, mm in zip(slices, members):
+            per_t = sl[j]
+            if not isinstance(per_t, (list, tuple)) or len(per_t) != mm.extent("t"):
+                return None
+            frames.extend(per_t)
+        out.append(frames)
+    return out
+
+
 def _chain_slices(members: Sequence[ChainMember], key: str) -> Optional[List[List[Any]]]:
     """Each member's own slice of a per-M list, or ``None`` if any member cannot say."""
     got: List[List[Any]] = []
@@ -2291,6 +2344,10 @@ def chained_metadata(members: Sequence[ChainMember], axis: str, n: int,
     :data:`SOURCE_CLOCK_KEY` itself retires onto T: the built series is ONE file's worth of
     clock now, and ``frame_time_jd`` carries it.
 
+    :data:`FRAME_Z_KEY` (each frame's recorded focus) is per-M on the outside but per-T in
+    the middle, so onto T it is concatenated per position, member by member, and follows the
+    same interleaving order — every frame keeps the focus it was taken at.
+
     ``dt_s``/``z_step_um`` are deliberately left alone. They describe the spacing WITHIN a
     file, which the chain does not change; the gap BETWEEN two files is unknown and this
     schema has nowhere to put an irregular one. See ``util.chain``'s description. The one
@@ -2364,10 +2421,17 @@ def chained_metadata(members: Sequence[ChainMember], axis: str, n: int,
                                      for mm, c in zip(members, clocks) for v in c]
         if any(SOURCE_CLOCK_KEY in mm.metadata for mm in members):
             out[SOURCE_CLOCK_KEY] = None
+        # Each frame's recorded focus travels with its frame (2026-12-10): per position, the
+        # members' frames laid end to end — the generic per-M rule above would have DROPPED
+        # it, because a frame log never agrees across files taken at different times.
+        if any(FRAME_Z_KEY in mm.metadata for mm in members):
+            out[FRAME_Z_KEY] = _chain_frame_z(members)
         perm = chain_frame_order(members, axis, order)
         if perm is not None:
             out.update(time_subset({key: out[key] for key in PER_TIME_KEYS
                                     if isinstance(out.get(key), list)}, perm))
+            if isinstance(out.get(FRAME_Z_KEY), list):
+                out[FRAME_Z_KEY] = [[per_t[i] for i in perm] for per_t in out[FRAME_Z_KEY]]
         # Each member's per-frame seconds are on its OWN timeline, so laid end to end they
         # describe no seam at all (FRAME_TIME_S_KEY): dropped, never concatenated.
         if any(mm.metadata.get(FRAME_TIME_S_KEY) is not None for mm in members):
@@ -2858,6 +2922,7 @@ __all__ = [
     "plane_pick", "select_plane",
     "POSITION_GROUP_KEY", "POSITION_NAME_KEY",
     "PER_POSITION_KEYS", "position_subset", "drop_position_keys", "SOURCE_FILE_KEY",
+    "FRAME_Z_KEY",
     "SOURCE_CLOCK_KEY", "SOURCE_PATH_KEY", "source_file_runs", "chain_grow",
     "chained_metadata", "ChainMember", "chain_members", "chain_member_frame_clock",
     "chain_frame_order", "chain_uniform_step_s", "stamp_source_file", "scope_stamp_subset",

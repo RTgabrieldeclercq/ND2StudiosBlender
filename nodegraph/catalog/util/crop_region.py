@@ -63,7 +63,8 @@ _KEEP: Tuple[str, ...] = ("inside", "outside")
 _FILL: Tuple[str, ...] = ("zero", "nan")
 #: Per-M keys that describe WHERE a field is; a window moves the corner, so they are
 #: retired and `origin_um` restated from the window (the maintained key, `field_box`).
-_GEOMETRY_POSITION_KEYS = ("stage_xy_um", "stage_z_um", "__align_um__", "align_to_ncc")
+_GEOMETRY_POSITION_KEYS = ("stage_xy_um", "stage_z_um", "frame_z_um", "__align_um__",
+                           "align_to_ncc")
 
 
 class _Win(NamedTuple):

@@ -4395,6 +4395,12 @@ def main(argv) -> int:
     # dataset). Injected AFTER the first pull and without clearing `_providers`: a cleared
     # provider re-resolves, and re-resolving rewrites `_channel_display` from the source.
     win.runner._channel_display[("synthetic",)]["stage_xy_um"] = _STAGE
+    # …and the focus: one PLANNED focus per position, and the focus the Z drive RECORDED for
+    # every frame (frame_z_um[m][t][k], 2026-12-10), which the readout must prefer
+    _FOCUS_PLAN = [10.0, 20.0, 30.0]
+    _FOCUS_LOG = [[[11.25]], [[21.5]], [[31.75]]]
+    win.runner._channel_display[("synthetic",)]["stage_z_um"] = _FOCUS_PLAN
+    win.runner._channel_display[("synthetic",)]["frame_z_um"] = _FOCUS_LOG
     # display metadata is not part of any recipe hash (by design — it must never re-key a
     # memo), so the memoized payload has to be dropped for the fresh seed to be seen
     win.runner._memo.clear()
@@ -4405,6 +4411,8 @@ def main(argv) -> int:
     _await_pull()
     assert win.viewer._dataset.metadata.get("stage_xy_um") == _STAGE, \
         "the stage log must ride on the payload the Viewer reads"
+    assert win.viewer._dataset.metadata.get("frame_z_um") == _FOCUS_LOG, \
+        "…and so must the per-frame focus log"
 
     from nodelab_v2.viewer import _HOVER_HINT
     _hsurf = win.viewer._pick_targets()[-1]
@@ -4426,10 +4434,40 @@ def main(argv) -> int:
     assert " px" in _evt and "µm" in _evt and "stage " in _evt, \
         f"a real mouse move over the image produced no readout: {_evt!r}"
 
-    # (1b) the field CENTRE is exactly the logged stage position — the one point where the
-    # offset arithmetic cannot hide a sign error or an off-by-half-a-field
+    # (1b) the stage part is EXACTLY what Measure writes for this pixel — the readout calls
+    # the same function (`placement.stage_position_um`, 2026-12-10). Before that it had its
+    # own copy that ran image +x along stage +x: the mirror of Measure / Stitch / Overlay
+    # (DEFAULT_FLIP), up to half a field away from the cell's own Measure row.
+    from nodegraph.placement import DEFAULT_FLIP, stage_position_um
+    _PS = _RN._SYNTH_META["pixel_size_um"]
+
+    def _stage_of(px: float, py: float) -> tuple:
+        _m, _t, _z, _c = win.viewer._payload_coords()
+        _p = stage_position_um(win.viewer._dataset.metadata, win.viewer._axes, [_m],
+                               [px * _PS], [py * _PS], [_z], t=[_t], flip=DEFAULT_FLIP)
+        return tuple(float(_p[k][0]) for k in ("stage_x_um", "stage_y_um", "stage_z_um"))
+
+    def _stage_part(line: str) -> str:
+        return next((s for s in line.split("  ·  ") if s.startswith("stage ")), "")
+
     _mid = win.viewer._hover_text((_cx, _cy))
-    assert "stage 1024.0, -2000.0" in _mid, f"stage centre is wrong: {_mid!r}"
+    _sx0, _sy0, _sz0 = _stage_of(_cx, _cy)
+    assert _stage_part(_mid) == f"stage x {_sx0:.1f}, y {_sy0:.1f}, z {_sz0:.2f} µm", \
+        f"the hover's stage part must be Measure's: {_mid!r}"
+    # the field CENTRE is the logged stage position (to the half pixel Measure's own
+    # pixel-index convention leaves), and Z is the RECORDED focus of this frame (m=1)
+    assert abs(_sx0 - 1024.0) <= 0.5 * _PS + 1e-9 and abs(_sy0 + 2000.0) <= 0.5 * _PS + 1e-9, \
+        (_sx0, _sy0)
+    assert "z 21.50 µm" in _mid and "planned" not in _mid, \
+        f"Z must be the frame's recorded focus, not the plan (20.0): {_mid!r}"
+    # without a per-frame log the readout falls back to the plan — and says so
+    _ds_logged = win.viewer._dataset
+    win.viewer._dataset = _ds_logged.with_metadata(frame_z_um=None)
+    try:
+        _plan_line = win.viewer._hover_text((_cx, _cy))
+    finally:
+        win.viewer._dataset = _ds_logged
+    assert "z 20.00 µm (planned z)" in _plan_line, _plan_line
     # the exact centre (119.5, 99.5) is the corner shared by four pixels; the readout names
     # the one whose value it prints (nearest centre, half up) — it used to say "x 119, y 99"
     # beside pixel (120, 100)'s value, which `_v0` below has always read
@@ -4464,10 +4502,13 @@ def main(argv) -> int:
     win.viewer._on_channel_toggle(1)
     _await_planes(1)
 
-    # one pixel to the right is exactly one pixel_size_um along the stage
-    _right = win.viewer._hover_text((_cx + 1, _cy))
-    _sx = float(_right.split("stage ")[1].split(",")[0])
-    assert abs(_sx - (1024.0 + _RN._SYNTH_META["pixel_size_um"])) < 1e-6, _right
+    # ten pixels to the right is ten pixel_size_um along the stage, toward stage −x on
+    # this scope (DEFAULT_FLIP); ten so the 0.1 µm print cannot hide the direction
+    def _hover_sx(line: str) -> float:
+        return float(_stage_part(line).split("stage x ")[1].split(",")[0])
+
+    _right = win.viewer._hover_text((_cx + 10, _cy))
+    assert abs((_hover_sx(_right) - _hover_sx(_mid)) + 10 * _PS) <= 0.1 + 1e-9, (_mid, _right)
     # …and in the letterbox margin the line drops back to its hint rather than freezing
     # on a stale coordinate, which would read as a live one
     _tl = win.viewer._view.plane_to_widget(0.0, 0.0)
@@ -4509,7 +4550,7 @@ def main(argv) -> int:
     assert abs(_shown - _rawv) > 0.5, \
         f"…and the node's own number must be the one it computed: {_enh!r}"
     # geometry is preserved, so the stage arithmetic still holds — checked at the centre
-    assert "stage 1024.0, -2000.0" in win.viewer._hover_text((_cx, _cy)), \
+    assert _stage_part(win.viewer._hover_text((_cx, _cy))) == _stage_part(_mid), \
         win.viewer._hover_text((_cx, _cy))
 
     # (3) a CROP re-addresses (x, y): the raw pixel at the same index is a different
@@ -4533,8 +4574,10 @@ def main(argv) -> int:
         f"…while position and microns are still true in the node's own grid: {_crop!r}"
 
     _ok("P3 hover readout: a REAL mouse move over the image reports the pixel's position, "
-        "its microns and its ABSOLUTE stage coordinate (exact at the field centre, and one "
-        "pixel across moves it by one pixel_size_um) plus every shown channel's value; a "
+        "its microns and its ABSOLUTE stage x/y/z — Measure's own numbers for that pixel "
+        "(DEFAULT_FLIP: ten pixels right is ten pixel_size_um toward stage -x), z the focus "
+        "RECORDED for that frame, '(planned z)' without a log — plus every shown channel's "
+        "value; a "
         "sigma-3 blur puts the untouched file value beside its own; viewing the load itself "
         "claims no processing step; a crop withholds stage AND raw rather than reporting "
         "the wrong pixel; leaving the image clears the line")

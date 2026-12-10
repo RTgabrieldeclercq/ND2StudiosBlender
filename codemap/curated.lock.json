@@ -475,10 +475,10 @@
  },
  "WF-07": {
   "anchors": {
-   "file:nodelab_v2/ingest.py": "4f4db9bb62f2a2e9e53ee6f79722ec39",
+   "file:nodelab_v2/ingest.py": "580cc4d81095af136e81bf4803164240",
    "sym:nodelab_v2.runner.EngineRunner": "133a342d1f8a3391b2398f98b13ba846"
   },
-  "blessed": "2026-10-13",
+  "blessed": "2026-12-10",
   "file": "codemap/workflows.md"
  },
  "WF-08": {

@@ -11584,6 +11584,207 @@ def test_measure_stage_position() -> None:
         "stage_* column is NaN, never a guessed 0")
 
 
+def test_frame_z_log() -> None:
+    """The per-FRAME focus log, ``frame_z_um[m][t][k]`` (2026-12-10) — the Z drive position
+    the microscope READ BACK for every frame, read by the Viewer's hover and by Measure.
+
+    ``stage_z_um[m]`` is the PLANNED focus, one per position; Perfect Focus moves the real
+    one away from it over a time course (6-9 µm on the WellA3 GFP file, 12-16 µm on the CRC
+    Run 3 TFM stacks). Proves, on a 2-position × 2-timepoint × 3-slice fixture whose log
+    drifts differently per position and per frame:
+
+    1. **reader** — :func:`recorded_z_um` returns the logged value at an integer slice, is
+       linear between neighbouring logged slices at a fractional one, and NaN for an
+       unrecorded cell, a wrong-shaped log, or an address outside the axes;
+    2. **precedence** — :func:`stage_position_um` prefers the recorded focus of the row's
+       own frame, falls back to the planned one cell by cell, and with no ``t`` is exactly
+       the planned answer it always was;
+    3. **key family** — the log follows a position subset (outer), a time subset (middle),
+       a Z subset (inner, and a single picked plane keeps ITS focus even when the home
+       plane was cut — the planned answer reports the home plane's there), retires with a
+       temporal stack and a stitch, and is concatenated per position by a chain onto T,
+       through the interleaving order;
+    4. **Measure** — the point, label and pixel branches all write the recorded focus of
+       each row's own (m, t, z) into ``stage_z_um``;
+    5. **ND2 reader** — :func:`nodelab_v2.nd2_meta._frame_z_log` lays the event table out
+       as ``[m][t][z]``, ``None`` for an unlisted frame, ``[]`` without a Z column;
+    6. **solo scope** — :func:`nodelab_v2.runner.pinned_seed_metadata` subsets the Z-indexed
+       keys under a Z pin, so a pinned plane is not placed at the home plane's focus.
+    """
+    from nodegraph import metadata as _md
+    from nodegraph import placement as _pl
+    from nodegraph.metadata import (ChainMember, chained_metadata, drop_position_keys,
+                                    drop_time_lists, position_subset, time_subset,
+                                    z_home_after)
+    from nodegraph.nodes import COMPUTES
+    from nodegraph.placement import (FRAME_Z_KEY, recorded_z_um, stage_position_um,
+                                     z_um_of_slice)
+    from nodegraph.provider import ArrayProvider
+    from nodegraph.structure import StructureTable as _ST
+
+    assert _md.FRAME_Z_KEY == _pl.FRAME_Z_KEY == "frame_z_um"
+    assert FRAME_Z_KEY in _md.PER_POSITION_KEYS
+
+    M, T, Z, Y, X = 2, 2, 3, 4, 5
+    ax = AxisSizes(m=M, t=T, z=Z, c=1, y=Y, x=X)
+    log = [[[500.0, 502.0, 504.0], [507.0, 509.5, None]],
+           [[600.0, 602.0, 604.0], [590.0, 592.0, 594.0]]]
+    meta = {"pixel_size_um": 0.5, "z_step_um": 2.0, "bit_depth": 16,
+            "stage_xy_um": [[100.0, 200.0], [300.0, 400.0]], "stage_z_um": [500.0, 600.0],
+            "z_home_index": 0, "z_bottom_to_top": True, FRAME_Z_KEY: log}
+
+    def planned(m: int, k: float) -> float:
+        return 500.0 + 100.0 * m + 2.0 * k
+
+    # ── 1. the reader ────────────────────────────────────────────────────────────
+    rz = recorded_z_um(meta, ax, [0, 0, 1, 0, 0], [1, 1, 1, 1, 0], [1.0, 0.5, 2.0, 2.0, 1.5])
+    assert np.allclose(rz[:3], [509.5, 508.25, 594.0]), rz
+    assert np.isnan(rz[3]), "an unrecorded cell is NaN, never a neighbour's value"
+    assert np.isclose(rz[4], 503.0), rz
+    # (0, 1, 1.5) straddles the unrecorded slice 2 → NaN; (0, 1, 1.0) reads slice 1 alone
+    assert np.isnan(recorded_z_um(meta, ax, 0, 1, 1.5)[0])
+    assert np.isclose(recorded_z_um(meta, ax, 0, 1, 1.0)[0], 509.5)
+    for bad_ax in (AxisSizes(m=M, t=3, z=Z, c=1, y=Y, x=X),
+                   AxisSizes(m=3, t=T, z=Z, c=1, y=Y, x=X),
+                   AxisSizes(m=M, t=T, z=1, c=1, y=Y, x=X)):
+        assert np.isnan(recorded_z_um(meta, bad_ax, 0, 0, 0)).all(), \
+            f"a log that does not describe {bad_ax} must not be read"
+    assert np.isnan(recorded_z_um(meta, ax, [2, -1, 0], [0, 0, 2], [0, 0, 0])).all()
+    assert np.isnan(recorded_z_um({}, ax, 0, 0, 0)).all()
+
+    # ── 2. precedence ────────────────────────────────────────────────────────────
+    sp = stage_position_um(meta, ax, [0, 0, 1], [1.0, 1.0, 1.0], [1.0, 1.0, 1.0],
+                           [1.0, 2.0, 0.0], t=[1, 1, 1])["stage_z_um"]
+    assert np.allclose(sp, [509.5, planned(0, 2.0), 590.0]), sp
+    no_t = stage_position_um(meta, ax, [0, 1], [0.0, 0.0], [0.0, 0.0], [1.0, 2.0])
+    assert np.allclose(no_t["stage_z_um"], [planned(0, 1.0), planned(1, 2.0)]), no_t
+    bare = {k: v for k, v in meta.items() if k != FRAME_Z_KEY}
+    assert np.allclose(stage_position_um(bare, ax, [1], [0.0], [0.0], [2.0],
+                                         t=[1])["stage_z_um"], planned(1, 2.0))
+
+    # ── 3. the key family ────────────────────────────────────────────────────────
+    assert position_subset(meta, [1, 0])[FRAME_Z_KEY] == [log[1], log[0]]
+    assert time_subset(meta, [1])[FRAME_Z_KEY] == [[log[0][1]], [log[1][1]]]
+    zc = z_home_after(meta, [2])
+    assert zc == {"z_home_index": None,
+                  FRAME_Z_KEY: [[[504.0], [None]], [[604.0], [594.0]]]}, zc
+    picked = {**meta, **zc}
+    ax1 = AxisSizes(m=M, t=T, z=1, c=1, y=Y, x=X)
+    assert np.isclose(recorded_z_um(picked, ax1, 1, 0, 0)[0], 604.0)
+    assert z_um_of_slice(picked, ax1, 1, 0) == 600.0, \
+        "the fixture's point: the planned answer for one picked plane is the HOME plane's"
+    assert z_home_after(meta, [2, 0])[FRAME_Z_KEY][1][1] == [594.0, 590.0]
+    assert z_home_after(meta, [5]).get(FRAME_Z_KEY, "x") is None
+    assert drop_time_lists(meta).get(FRAME_Z_KEY, "kept") is None
+    assert FRAME_Z_KEY in drop_time_lists(meta)
+    assert FRAME_Z_KEY in drop_position_keys(meta)
+    # a chain onto T: per position, file A's frames then file B's — and interleaved by clock
+    ax_a = AxisSizes(m=M, t=2, z=Z, c=1, y=Y, x=X)
+    log_b = [[[700.0, 701.0, 702.0]], [[800.0, 801.0, 802.0]]]
+    md_a = {**meta, "frame_time_jd": [1.0, 3.0]}
+    md_b = {**meta, FRAME_Z_KEY: log_b, "frame_time_jd": [2.0]}
+    ax_b = AxisSizes(m=M, t=1, z=Z, c=1, y=Y, x=X)
+    members = [ChainMember(source=0, metadata=md_a, input_axes=ax_a, start=0, count=M),
+               ChainMember(source=1, metadata=md_b, input_axes=ax_b, start=0, count=M)]
+    block = chained_metadata(members, "t", M)
+    assert block[FRAME_Z_KEY] == [[*log[0], *log_b[0]], [*log[1], *log_b[1]]], block
+    inter = chained_metadata(members, "t", M, order="time")
+    assert inter["frame_time_jd"] == [1.0, 2.0, 3.0], inter.get("frame_time_jd")
+    assert inter[FRAME_Z_KEY] == [[log[0][0], log_b[0][0], log[0][1]],
+                                  [log[1][0], log_b[1][0], log[1][1]]], inter[FRAME_Z_KEY]
+
+    # ── 4. Measure: point, label and pixel branches ──────────────────────────────
+    define_node("io.framezseed", "S", outputs=[OutDataset()])
+    env = MetaEnvelope(axes=ax, metadata={k: v for k, v in meta.items()
+                                          if k in ("pixel_size_um", "z_step_um",
+                                                   "bit_depth")})
+    img = np.zeros((M, T, Z, 1, Y, X), dtype=float)
+
+    def run(op_params, seed):
+        g = Graph()
+        g.add(NodeInstance("S", "io.framezseed"))
+        g.add(NodeInstance("Q", "analysis.measure", **op_params))
+        g.connect("S", "Q")
+        e = Engine(g, computes=COMPUTES, seeds={"S": seed}, meta_seeds={"S": env})
+        return e.pull("Q")
+
+    rows = [(0, 1, 1.0), (1, 1, 0.0), (0, 0, 2.0), (0, 1, 2.0)]     # (m, t, z)
+    n = len(rows)
+    ptab = _ST(D.POINT, {"id": np.arange(1, n + 1, dtype=np.int64),
+                         "m": np.array([r[0] for r in rows], np.int64),
+                         "t": np.array([r[1] for r in rows], np.int64),
+                         "c": np.zeros(n, np.int64),
+                         "z": np.array([r[2] for r in rows], float),
+                         "y": np.full(n, 2.0), "x": np.full(n, 3.0)},
+               layer="blobs", z_kind="plane_index")
+    out_pt = run({"modes": {"target": "point"}},
+                 Dataset(axes=ax, metadata=meta).with_image(ArrayProvider(img))
+                 .with_structure(ptab))
+    got = np.asarray(out_pt.get(D.POINT, "stage_z_um", layer="blobs").values, float)
+    assert np.allclose(got, [509.5, 590.0, 504.0, planned(0, 2.0)]), got
+
+    raster = np.zeros((M, T, Z, 1, Y, X), dtype=np.int64)
+    raster[0, 1, 1, 0, 2, 3] = 1
+    raster[1, 1, 2, 0, 1, 1] = 2
+    ltab = _ST(D.LABEL, {"id": np.array([1, 2], np.int64), "m": np.array([0, 1], np.int64),
+                         "t": np.array([1, 1], np.int64), "c": np.zeros(2, np.int64),
+                         "area": np.array([1, 1], np.int64), "z": np.array([1.0, 2.0]),
+                         "y": np.array([2.0, 1.0]), "x": np.array([3.0, 1.0])},
+               layer="labels", z_kind="plane_index")
+    out_lab = run({}, Dataset(axes=ax, metadata=meta).with_image(ArrayProvider(img))
+                  .with_layer(D.VOXEL, "labels", raster).with_structure(ltab))
+    got = np.asarray(out_lab.get(D.LABEL, "stage_z_um", layer="labels").values, float)
+    assert np.allclose(got, [509.5, 594.0]), got
+
+    out_px = run({"modes": {"target": "pixel", "pixels_of": "volume"}},
+                 Dataset(axes=ax, metadata=meta).with_image(ArrayProvider(img))
+                 .with_layer(D.VOXEL, "labels", raster).with_structure(ltab))
+    px = {a.name: np.asarray(a.values) for a in out_px.layers_on(D.POINT)
+          if a.layer == "pixels"}
+    want = np.array([planned(int(m), float(z)) if log[int(m)][int(t)][int(z)] is None
+                     else log[int(m)][int(t)][int(z)]
+                     for m, t, z in zip(px["m"], px["t"], px["z"])])
+    assert len(want) == M * T * Z * Y * X
+    assert np.allclose(px["stage_z_um"].astype(float), want)
+
+    # ── 5. the ND2 reader ────────────────────────────────────────────────────────
+    from nodelab_v2.nd2_meta import _frame_z_log
+
+    class _Events:
+        def __init__(self, ev):
+            self._ev = ev
+
+        def events(self, orient="list"):
+            return self._ev
+
+    ev = {"T Index": [0, 0, 1], "P Index": [0, 1, 0], "Z Index": [1, 0, 0],
+          "Z Coord [µm]": [10.0, 20.0, 30.0]}
+    assert _frame_z_log(_Events(ev), "P", 2, 2, 2) == \
+        [[[None, 10.0], [30.0, None]], [[20.0, None], [None, None]]]
+    assert _frame_z_log(_Events({"T Index": [0], "Time [s]": [0.0]}), "P", 1, 1, 1) == []
+    assert _frame_z_log(_Events({"Z Coord [µm]": [5.0, 6.0], "T Index": [0, 1]}),
+                        None, 1, 2, 1) == [[[5.0], [6.0]]]
+    assert _frame_z_log(_Events({"Z Coord [µm]": [5.0], "T Index": [0]}), "P", 3, 1, 1) == [], \
+        "a multi-position file with no position column cannot be laid out"
+
+    # ── 6. the solo-frame scope's Z pin ──────────────────────────────────────────
+    from nodelab_v2.runner import pinned_seed_metadata
+
+    seed = pinned_seed_metadata({}, dict(meta), (None, None, (2,), None), M, T, Z)
+    assert seed[FRAME_Z_KEY] == zc[FRAME_Z_KEY] and "z_home_index" not in seed, seed
+    whole = pinned_seed_metadata({}, dict(meta), (None, None, (), None), M, T, Z)
+    assert whole[FRAME_Z_KEY] == log and whole["z_home_index"] == 0
+
+    _ok("frame Z log (2026-12-10): recorded_z_um reads frame_z_um[m][t][k] (linear between "
+        "logged neighbours, NaN for an unrecorded cell or a log of the wrong shape); "
+        "stage_position_um prefers it over the planned focus cell by cell; the log follows "
+        "position / time / Z subsets (a picked plane keeps its own focus where the planned "
+        "answer reports the home plane's), retires with a temporal stack or a stitch, and "
+        "concatenates per position onto T through the interleaving order; Measure's point, "
+        "label and pixel branches write each row's own frame's focus; the ND2 reader lays "
+        "the event table out as [m][t][z]; a solo Z pin subsets it")
+
+
 def test_grow_points() -> None:
     """``transform.grow_points`` (2026-08-04) — Points → grown Label regions.
 
@@ -36671,6 +36872,7 @@ def main() -> int:
     test_publish_workspace_recipe()
     test_measure_points()
     test_measure_stage_position()
+    test_frame_z_log()
     test_grow_points()
     test_grow_labels()
     test_scope_facility()

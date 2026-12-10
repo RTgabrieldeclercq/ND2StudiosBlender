@@ -8,12 +8,12 @@
 | GUI-layer ops (`io.load`, `view.viewer`, `io.dock`, `page.input`, `page.output`) | 6 |
 | sockets + mode selectors | 1487 |
 | mapped Python modules | 412 |
-| indexed symbols | 6704 |
+| indexed symbols | 6710 |
 | first-party import edges | 2248 |
-| LOC — `nodegraph/` | 141,104 |
-| LOC — `nodelab_v2/` | 73,628 |
-| LOC — `scripts/` | 23,554 |
-| map fingerprint | `bfe168bca804de9ea4ae4f1edab0e460` |
+| LOC — `nodegraph/` | 141,495 |
+| LOC — `nodelab_v2/` | 73,722 |
+| LOC — `scripts/` | 23,597 |
+| map fingerprint | `723d2aa503044df9bc0d0ead2b6db22c` |
 | gates last verified green | **2026-10-07** |
 
 `gates last verified green` moves only when a human or agent passes

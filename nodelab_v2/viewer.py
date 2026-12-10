@@ -4880,19 +4880,51 @@ class ViewerPanel(QWidget):
         reader to look for a precision that is not there."""
         return f"{int(round(v))}" if float(v).is_integer() else f"{v:.4g}"
 
-    def _stage_xy(self, m: int) -> Optional[Tuple[float, float]]:
-        """Multipoint ``m``'s stage coordinate (µm) from the file's position log, or
-        ``None`` when the file carried none (every TIFF, and an ND2 whose SDK did not fill
-        the loop in). Read live from the payload's metadata — :data:`STAGE_KEYS` rides on
-        the dataset, not on the locked calibration schema."""
+    def _stage_text(self, pt: Tuple[float, float], psize: Optional[float]) -> str:
+        """``stage x …, y …, z … µm`` — the ABSOLUTE microscope position of the pixel at
+        ``pt`` on the frame under the cursor, or ``""`` when the file placed none of it
+        (every TIFF, and an ND2 whose SDK did not fill the loops in). Read live from the
+        payload's metadata — :data:`STAGE_KEYS` rides on the dataset, not on the locked
+        calibration schema — at the PAYLOAD's own (m, t, z) (:meth:`_payload_coords`):
+        under the solo-frame scope the per-position and per-frame logs are subset with
+        the payload, so the global cursor would index the wrong entry.
+
+        The arithmetic is :func:`nodegraph.placement.stage_position_um`, the function
+        ``analysis.measure`` writes its ``stage_x_um``/``stage_y_um``/``stage_z_um``
+        columns with, so a pixel hovered here and the same pixel measured read the same
+        three numbers. Until 2026-12-10 this line had its own copy, which ran image +x
+        along stage +x: on this scope that is the MIRROR of the Measure / Stitch /
+        Overlay handedness (:data:`~nodegraph.placement.DEFAULT_FLIP`), so the hover put a
+        cell up to half a field away from its own Measure row.
+
+        ``z`` is the focus the microscope RECORDED for this very frame
+        (:data:`~nodegraph.placement.FRAME_Z_KEY`: Perfect Focus drift over time and the
+        slice's own readback are in it). A file that logged no per-frame focus falls back
+        to the planned one, and the line says ``(planned z)`` so the two are never
+        confused: on the WellA3 GFP file they differ by up to 9 µm by the last frame."""
+        ax = self._axes
         md = getattr(self._dataset, "metadata", None) or {}
-        xy = md.get("stage_xy_um") or []
-        if not (0 <= m < len(xy)):
-            return None
-        try:
-            return float(xy[m][0]), float(xy[m][1])
-        except (TypeError, ValueError, IndexError):
-            return None
+        if ax is None or not md:
+            return ""
+        from nodegraph.placement import DEFAULT_FLIP, recorded_z_um, stage_position_um
+        m, t, z, _c = self._payload_coords()
+        ps = float(psize) if psize else 0.0
+        pos = stage_position_um(md, ax, [m], [pt[0] * ps], [pt[1] * ps], [z], t=[t],
+                                flip=DEFAULT_FLIP)
+        sx, sy, sz = (float(pos[k][0]) for k in ("stage_x_um", "stage_y_um", "stage_z_um"))
+        bits: List[str] = []
+        if ps and np.isfinite(sx) and np.isfinite(sy):
+            # no thousands separator: stage coordinates run to five digits, and
+            # "-20,581.6" puts a comma inside a number in a line that separates
+            # numbers with commas — the reader cannot tell which comma is which.
+            bits += [f"x {sx:.1f}", f"y {sy:.1f}"]
+        planned = False
+        if np.isfinite(sz):
+            bits.append(f"z {sz:.2f}")
+            planned = not bool(np.isfinite(recorded_z_um(md, ax, m, t, z)[0]))
+        if not bits:
+            return ""
+        return "stage " + ", ".join(bits) + " µm" + (" (planned z)" if planned else "")
 
     def _hover_text(self, pt: Tuple[float, float]) -> str:
         """The readout line for a point in the node's full-resolution pixel space — the
@@ -4901,17 +4933,12 @@ class ViewerPanel(QWidget):
         :meth:`_sample` reads: they used to disagree (``int`` here, ``round`` there), so the
         right half of pixel 3 said "x 3" beside pixel 4's value.
 
-        The stage coordinate is offered ONLY when the raw probe is available, because that
-        callback's contract is exactly the guarantee this arithmetic needs: the viewed node
-        preserves the source's geometry, so ``(x, y)`` still indexes the field the stage log
-        describes and the field's centre is still its centre. After a crop or a resample
-        both of those stop being true, so the line quietly drops the stage part rather than
-        placing the pixel somewhere it is not.
-
-        Axis convention: image ``+x``/``+y`` (right / down) are taken to run along stage
-        ``+x``/``+y``. Nikon records the FIELD CENTRE, so the offset is measured from the
-        centre of the frame. If a stitched montage from this scope comes out mirrored in
-        Y, that is the sign to flip here — the file does not state the handedness."""
+        The stage position (:meth:`_stage_text`) is offered ONLY when the raw probe is
+        available, because that callback's contract is exactly the guarantee this
+        arithmetic needs: the viewed node preserves the source's geometry, so ``(x, y, z)``
+        still indexes the field and the frame the stage logs describe. After a crop or a
+        resample that stops being true, so the line quietly drops the stage part rather
+        than placing the pixel somewhere it is not."""
         m, t, z, _c = self.coords()
         parts = [f"x {int(np.floor(pt[0] + 0.5))}, y {int(np.floor(pt[1] + 0.5))} px"]
 
@@ -4949,14 +4976,9 @@ class ViewerPanel(QWidget):
 
         if psize:
             parts.append(f"{pt[0] * psize:.1f}, {pt[1] * psize:.1f} µm")
-            stage = self._stage_xy(m) if raw_ok else None
-            if stage is not None and self._axes is not None:
-                sx = stage[0] + (pt[0] - (self._axes.x - 1) / 2.0) * psize
-                sy = stage[1] + (pt[1] - (self._axes.y - 1) / 2.0) * psize
-                # no thousands separator: stage coordinates run to five digits, and
-                # "-20,581.6, -29,481.1" puts a comma inside each number AND between
-                # them — the reader cannot tell which comma pairs the numbers.
-                parts.append(f"stage {sx:.1f}, {sy:.1f} µm")
+        stage = self._stage_text(pt, psize) if raw_ok else ""
+        if stage:
+            parts.append(stage)
         if vals:
             parts.append(" · ".join(vals))
         regions = self._label_ids_at(pt)

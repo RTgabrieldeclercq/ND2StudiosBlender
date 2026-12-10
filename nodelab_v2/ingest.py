@@ -265,7 +265,12 @@ CHANNEL_DISPLAY_KEYS = ("channel_names", "channel_emission_nm",
 #: :data:`CALIBRATION_KEYS` scalars, and no ``meta_transform`` knows how to keep it true
 #: across a crop or a resample. Treat it as *display* provenance: the readout labels it as
 #: read from the file.
-STAGE_KEYS = ("stage_xy_um", "stage_z_um")
+#:
+#: ``frame_z_um[m][t][k]`` (2026-12-10) is the focus the Z drive READ BACK for every frame
+#: (:data:`nodegraph.placement.FRAME_Z_KEY`): ``stage_z_um`` is the plan, this is what
+#: Perfect Focus actually did. The hover readout and ``analysis.measure``'s ``stage_z_um``
+#: column prefer it wherever it covers the frame.
+STAGE_KEYS = ("stage_xy_um", "stage_z_um", "frame_z_um")
 
 #: the rest of the **placement vocabulary** (2026-07-31) — what it takes to say where a
 #: voxel of THIS file is on the microscope, and when it was acquired, in terms another
